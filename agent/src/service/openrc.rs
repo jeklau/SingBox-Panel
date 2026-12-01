@@ -7,7 +7,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use tokio::time::sleep;
 
 use crate::atomic_file::write_atomic_file;
-use crate::paths::{singbox_binary, CONFIG_DIR, CONFIG_FILE, SERVICE_NAME};
+use crate::paths::{singbox_binary, CONFIG_DIR, CONFIG_FILE, SERVICE_NAME, STATE_DIR};
 
 use super::{run_ok, run_with_output};
 
@@ -45,6 +45,7 @@ impl OpenRcServiceManager {
     }
 
     pub async fn prepare(&self) -> Result<String> {
+        std::fs::create_dir_all(STATE_DIR).context("create sing-box state directory")?;
         let bin = singbox_binary();
         ensure_openrc_singbox_service(bin.to_str().unwrap_or("/usr/bin/sing-box"))?;
         ensure_openrc_logging()?;
@@ -164,7 +165,7 @@ pub fn openrc_singbox_service_script(binary: &str) -> String {
 description="sing-box service"
 supervisor="supervise-daemon"
 command={binary:?}
-command_args="run --disable-color -C /etc/sing-box"
+command_args="run --disable-color -D {state_dir} -C /etc/sing-box"
 respawn_delay=5
 respawn_max=0
 
@@ -173,11 +174,13 @@ depend() {{
 }}
 
 start_pre() {{
+	mkdir -p {state_dir}
 	"$command" check -C /etc/sing-box
 }}
 "#,
         marker = OPENRC_MANAGED_MARKER,
         binary = binary,
+        state_dir = STATE_DIR,
     )
 }
 

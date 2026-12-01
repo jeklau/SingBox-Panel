@@ -11,6 +11,9 @@ pub const CONFIG_DIR: &str = "/etc/sing-box";
 /// Official sing-box config file.
 pub const CONFIG_FILE: &str = "/etc/sing-box/config.json";
 
+/// Official sing-box state directory (used for cache.db with `-D`).
+pub const STATE_DIR: &str = "/var/lib/sing-box";
+
 /// Official sing-box service / unit name.
 pub const SERVICE_NAME: &str = "sing-box";
 

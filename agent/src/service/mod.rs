@@ -77,6 +77,13 @@ impl ServiceManager {
         }
     }
 
+    pub async fn reset_failed(&self) {
+        match self {
+            Self::Systemd(m) => m.reset_failed().await,
+            Self::OpenRc(_) => {}
+        }
+    }
+
     pub async fn action(&self, action: &str) -> Result<String> {
         match self {
             Self::Systemd(m) => m.action(action).await,

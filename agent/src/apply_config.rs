@@ -190,6 +190,7 @@ pub async fn apply_config(config_bytes: &[u8]) -> Result<String> {
         }
     }
     if apply_err.is_none() {
+        manager.reset_failed().await;
         let action = config_apply_service_action(previous_state);
         if let Err(e) = manager.action(action).await {
             apply_err = Some(anyhow!("{} {action}: {e}", manager.kind()));
@@ -200,7 +201,11 @@ pub async fn apply_config(config_bytes: &[u8]) -> Result<String> {
     if apply_err.is_none() {
         if let Err(e) = wait_service_stable(&manager, Duration::from_secs(3), &expected_hash).await
         {
-            apply_err = Some(e);
+            if let Some(detail) = recent_startup_failure_detail(&manager).await {
+                apply_err = Some(anyhow!("{e}: {detail}"));
+            } else {
+                apply_err = Some(e);
+            }
         }
     }
     if let Some(err) = apply_err {
@@ -377,12 +382,12 @@ fn write_indent(out: &mut Vec<u8>, depth: usize) {
     }
 }
 
-fn config_apply_service_action(previous: ServiceState) -> &'static str {
-    if previous.active {
-        "restart"
-    } else {
-        "start"
-    }
+/// Always restart when applying a config: if systemd left the unit in
+/// `activating (auto-restart)` (waiting out `RestartSec=10s`), `start` will not
+/// interrupt the backoff timer, whereas `restart` starts immediately for
+/// active, stopped, failed, and auto-restarting units alike.
+fn config_apply_service_action(_previous: ServiceState) -> &'static str {
+    "restart"
 }
 
 async fn wait_service_stable(
@@ -551,6 +556,9 @@ async fn rollback_apply(
             errs.push(format!("restore service enablement: {e}"));
         }
         let action = if previous.active { "restart" } else { "stop" };
+        if action == "restart" {
+            manager.reset_failed().await;
+        }
         if let Err(e) = manager.action(action).await {
             errs.push(format!("restore service state with {action}: {e}"));
         }
@@ -667,8 +675,124 @@ fn copy_file_once(src: &str, dst: &str) -> Result<()> {
     }
 }
 
+async fn recent_startup_failure_detail(manager: &ServiceManager) -> Option<String> {
+    let (command, args) = manager.log_command(30, false);
+    let arg_refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+    let out = match tokio::time::timeout(Duration::from_secs(3), run(&command, &arg_refs)).await {
+        Ok(Ok(r)) => r.output,
+        _ => return None,
+    };
+    startup_failure_detail(&out)
+}
+
+fn startup_failure_detail(log_output: &str) -> Option<String> {
+    let clean = strip_ansi(log_output);
+    let lines: Vec<&str> = clean.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    if lines.is_empty() {
+        return None;
+    }
+    // Restrict to the most recent service start boundary when systemd logs are
+    // present so a stale error from an earlier run is never attributed to this apply.
+    let start_idx = lines
+        .iter()
+        .rposition(|l| {
+            l.contains("Started sing-box")
+                || l.contains("Starting sing-box")
+                || l.contains("Stopping sing-box")
+        })
+        .unwrap_or(0);
+    let recent = &lines[start_idx..];
+
+    let picked = recent
+        .iter()
+        .rev()
+        .find_map(|line| extract_level_message(line, "FATAL"))
+        .or_else(|| {
+            recent
+                .iter()
+                .rev()
+                .find(|line| {
+                    line.contains("killed by the OOM killer")
+                        || line.contains("status=9/KILL")
+                        || line.contains("Failed with result 'oom-kill'")
+                })
+                .map(|line| strip_syslog_prefix(line).to_string())
+        })
+        .or_else(|| {
+            recent
+                .iter()
+                .rev()
+                .find_map(|line| extract_level_message(line, "ERROR"))
+        })?;
+
+    Some(truncate_detail(picked.trim()))
+}
+
+fn extract_level_message(line: &str, level: &str) -> Option<String> {
+    let body = strip_syslog_prefix(line);
+    // Match both `FATAL[0000] msg` and `+0000 2026-... FATAL msg` / `FATAL msg`.
+    let idx = body.find(level)?;
+    let after = &body[idx + level.len()..];
+    let rest = if let Some(bracket) = after.strip_prefix('[') {
+        let close = bracket.find("] ")?;
+        if close > 12 {
+            return None;
+        }
+        bracket[close + 2..].trim()
+    } else if after.starts_with(' ') || after.starts_with('\t') {
+        after.trim()
+    } else {
+        return None;
+    };
+    if rest.is_empty() {
+        None
+    } else {
+        Some(rest.to_string())
+    }
+}
+
+fn strip_syslog_prefix(line: &str) -> &str {
+    // Strip `Dec 01 05:00:00 host sing-box[1234]: ` or `systemd[1]: `.
+    for marker in ["sing-box[", "systemd["] {
+        if let Some(pos) = line.find(marker) {
+            if let Some(colon) = line[pos..].find("]: ") {
+                return line[pos + colon + 3..].trim();
+            }
+        }
+    }
+    line.trim()
+}
+
+fn strip_ansi(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' && chars.peek() == Some(&'[') {
+            chars.next();
+            while let Some(next) = chars.next() {
+                if ('@'..='~').contains(&next) {
+                    break;
+                }
+            }
+            continue;
+        }
+        out.push(c);
+    }
+    out
+}
+
+fn truncate_detail(s: &str) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    if chars.len() > 300 {
+        chars[..300].iter().collect::<String>() + "…"
+    } else {
+        s.to_string()
+    }
+}
+
 fn check_failure_detail(out: &str) -> Option<String> {
-    let out = out.trim();
+    let clean = strip_ansi(out);
+    let out = clean.trim();
     if out.is_empty() {
         return None;
     }
@@ -685,11 +809,7 @@ fn check_failure_detail(out: &str) -> Option<String> {
             msg = msg[i + 2..].trim().to_string();
         }
     }
-    let chars: Vec<char> = msg.chars().collect();
-    if chars.len() > 300 {
-        msg = chars[..300].iter().collect::<String>() + "…";
-    }
-    Some(msg)
+    Some(truncate_detail(&msg))
 }
 
 #[cfg(test)]
@@ -715,7 +835,70 @@ mod tests {
 
     #[test]
     fn check_detail_strips_fatal_prefix() {
-        let d = check_failure_detail("FATAL[0000] missing certificate").unwrap();
+        let d = check_failure_detail("\x1b[31mFATAL\x1b[0m[0000] missing certificate").unwrap();
         assert_eq!(d, "missing certificate");
+    }
+
+    #[test]
+    fn config_apply_always_restarts() {
+        assert_eq!(
+            config_apply_service_action(ServiceState {
+                active: true,
+                enabled: true,
+            }),
+            "restart"
+        );
+        assert_eq!(
+            config_apply_service_action(ServiceState {
+                active: false,
+                enabled: true,
+            }),
+            "restart"
+        );
+    }
+
+    #[test]
+    fn startup_detail_extracts_fatal_after_last_start_boundary() {
+        let logs = concat!(
+            "Dec 01 04:00:00 vps sing-box[100]: FATAL[0000] stale error from yesterday\n",
+            "Dec 01 05:00:00 vps systemd[1]: Started sing-box.service - sing-box service.\n",
+            "Dec 01 05:00:01 vps sing-box[200]: \x1b[31mFATAL\x1b[0m[0000] start service: start router: initialize rule-set[0]: initial rule-set: geoip-telegram: unexpected status: 404 Not Found\n",
+            "Dec 01 05:00:01 vps systemd[1]: sing-box.service: Main process exited, code=exited, status=1/FAILURE\n",
+        );
+        assert_eq!(
+            startup_failure_detail(logs).as_deref(),
+            Some("start service: start router: initialize rule-set[0]: initial rule-set: geoip-telegram: unexpected status: 404 Not Found")
+        );
+    }
+
+    #[test]
+    fn startup_detail_ignores_stale_fatal_before_last_start() {
+        let logs = concat!(
+            "Dec 01 04:00:00 vps sing-box[100]: FATAL[0000] old failure\n",
+            "Dec 01 05:00:00 vps systemd[1]: Started sing-box.service - sing-box service.\n",
+            "Dec 01 05:00:01 vps sing-box[200]: INFO[0000] sing-box started (0.04s)\n",
+        );
+        assert_eq!(startup_failure_detail(logs), None);
+    }
+
+    #[test]
+    fn startup_detail_detects_oom_kill() {
+        let logs = concat!(
+            "Dec 01 05:00:00 vps systemd[1]: Started sing-box.service - sing-box service.\n",
+            "Dec 01 05:00:01 vps systemd[1]: sing-box.service: A process of this unit has been killed by the OOM killer.\n",
+        );
+        assert_eq!(
+            startup_failure_detail(logs).as_deref(),
+            Some("sing-box.service: A process of this unit has been killed by the OOM killer.")
+        );
+    }
+
+    #[test]
+    fn startup_detail_handles_openrc_timestamped_fatal() {
+        let logs = "+0000 2026-12-01 05:00:01 FATAL start service: listen tcp :443: bind: address already in use\n";
+        assert_eq!(
+            startup_failure_detail(logs).as_deref(),
+            Some("start service: listen tcp :443: bind: address already in use")
+        );
     }
 }

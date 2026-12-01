@@ -23,6 +23,10 @@ impl SystemdServiceManager {
         run_ok("systemctl", &["daemon-reload"]).await
     }
 
+    pub async fn reset_failed(&self) {
+        let _ = run_ok("systemctl", &["reset-failed", SERVICE_NAME]).await;
+    }
+
     pub async fn action(&self, action: &str) -> Result<String> {
         if action == "start" || action == "restart" {
             // Pick up a unit file rewritten by an install/upgrade.

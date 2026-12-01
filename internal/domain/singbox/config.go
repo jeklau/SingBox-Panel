@@ -60,7 +60,8 @@ type configOut struct {
 }
 
 type experimentalOut struct {
-	ClashAPI map[string]any `json:"clash_api"`
+	ClashAPI  map[string]any `json:"clash_api,omitempty"`
+	CacheFile map[string]any `json:"cache_file,omitempty"`
 }
 
 // BuildServerConfig renders a complete official sing-box config.json using the
@@ -189,12 +190,22 @@ func BuildServerConfig(in ServerConfigInput) ([]byte, error) {
 		Outbounds:   outbounds,
 		Route:       route,
 	}
+	var exp experimentalOut
 	if in.StatsController != "" {
 		clash := map[string]any{"external_controller": in.StatsController}
 		if in.StatsSecret != "" {
 			clash["secret"] = in.StatsSecret
 		}
-		cfg.Experimental = &experimentalOut{ClashAPI: clash}
+		exp.ClashAPI = clash
+	}
+	if len(httpClients) > 0 {
+		// Cache downloaded remote rule-sets in the service state directory
+		// (-D /var/lib/sing-box/cache.db) so subsequent config applies do not
+		// re-fetch every rule-set from scratch or fail on transient download hiccups.
+		exp.CacheFile = map[string]any{"enabled": true}
+	}
+	if exp.ClashAPI != nil || exp.CacheFile != nil {
+		cfg.Experimental = &exp
 	}
 	if in.StatsAPI != "" && in.StatsSecret != "" {
 		service, err := statsService(in.StatsAPI, in.StatsSecret)

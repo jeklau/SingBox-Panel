@@ -173,10 +173,10 @@ export const RuleSetsTab: React.FC<RuleSetsTabProps> = ({ serverId, ruleSets, ou
             label="标签"
             rules={[
               { required: true, message: '请输入规则集标签' },
-              { pattern: /^[a-zA-Z0-9_-]+$/, message: '标签只能包含字母、数字、下划线与连字符' },
+              { pattern: /^[a-zA-Z0-9_!-]+$/, message: '标签只能包含字母、数字、下划线、连字符与感叹号' },
             ]}
           >
-            <Input placeholder="geosite-cn" />
+            <Input placeholder="geosite-category-ai-!cn" />
           </Form.Item>
 
           <Form.Item name="type" label="类型">
@@ -223,9 +223,10 @@ export const RuleSetsTab: React.FC<RuleSetsTabProps> = ({ serverId, ruleSets, ou
             <Form.Item
               name="path"
               label="路径"
+              extra="请勿直接放在 /etc/sing-box/*.json，建议使用子目录如 /etc/sing-box/rule-sets/"
               rules={[{ required: true, message: '请输入服务器上的本地文件路径' }]}
             >
-              <Input placeholder="/etc/sing-box/rules.json" />
+              <Input placeholder="/etc/sing-box/rule-sets/rules.json" />
             </Form.Item>
           )}
         </Form>

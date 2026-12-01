@@ -938,16 +938,20 @@ func TestRuleSetRequestSupportsRemoteAndLocal(t *testing.T) {
 	if remote.Tag != "remote" || remote.URL != "https://example.com/rules.srs" || remote.Path != "" {
 		t.Fatalf("normalized remote rule-set = %+v", remote)
 	}
-	local := ruleSetReq{Tag: "local", Type: "local", Format: "source", Path: " /etc/sing-box/local.json ", URL: "stale"}
+	local := ruleSetReq{Tag: "local", Type: "local", Format: "source", Path: " /etc/sing-box/rule-sets/local.json ", URL: "stale"}
 	if err := normalizeRuleSetReq(&local); err != nil {
 		t.Fatal(err)
 	}
-	if local.Path != "/etc/sing-box/local.json" || local.URL != "" || local.UpdateInterval != "" {
+	if local.Path != "/etc/sing-box/rule-sets/local.json" || local.URL != "" || local.UpdateInterval != "" {
 		t.Fatalf("normalized local rule-set = %+v", local)
 	}
 	bad := ruleSetReq{Tag: "bad", Type: "local"}
 	if err := normalizeRuleSetReq(&bad); err == nil {
 		t.Fatal("local rule-set without path was accepted")
+	}
+	stray := ruleSetReq{Tag: "stray", Type: "local", Format: "source", Path: "/etc/sing-box/local.json"}
+	if err := normalizeRuleSetReq(&stray); err == nil {
+		t.Fatal("local JSON rule-set directly inside /etc/sing-box/ must be rejected")
 	}
 }
 

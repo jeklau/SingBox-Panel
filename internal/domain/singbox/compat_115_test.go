@@ -38,9 +38,17 @@ func TestBuildServerConfigRuleSetsUseExplicitHTTPClients(t *testing.T) {
 			DefaultHTTPClient string           `json:"default_http_client"`
 			RuleSet           []map[string]any `json:"rule_set"`
 		} `json:"route"`
+		Experimental struct {
+			CacheFile struct {
+				Enabled bool `json:"enabled"`
+			} `json:"cache_file"`
+		} `json:"experimental"`
 	}
 	if err := json.Unmarshal(raw, &cfg); err != nil {
 		t.Fatal(err)
+	}
+	if !cfg.Experimental.CacheFile.Enabled {
+		t.Fatalf("remote rule-sets must enable experimental.cache_file:\n%s", raw)
 	}
 	wantClients := []map[string]any{
 		{"tag": "http-via-land", "detour": "land"},
@@ -68,13 +76,16 @@ func TestBuildServerConfigRuleSetsUseExplicitHTTPClients(t *testing.T) {
 
 func TestBuildServerConfigWithoutRemoteRuleSetsHasNoHTTPClients(t *testing.T) {
 	raw, err := BuildServerConfig(ServerConfigInput{
-		RuleSets: []RuleSetInput{{Tag: "local", Type: "local", Path: "/etc/sing-box/local.srs"}},
+		RuleSets: []RuleSetInput{{Tag: "local", Type: "local", Path: "/etc/sing-box/rule-sets/local.srs"}},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if strings.Contains(string(raw), "http_client") {
 		t.Fatalf("local-only rule-sets must not emit HTTP clients:\n%s", raw)
+	}
+	if strings.Contains(string(raw), "cache_file") {
+		t.Fatalf("local-only rule-sets must not emit cache_file:\n%s", raw)
 	}
 }
 

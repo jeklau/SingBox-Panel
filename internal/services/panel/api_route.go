@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"path"
 	"strings"
 	"time"
 
@@ -597,6 +598,10 @@ func normalizeRuleSetReq(req *ruleSetReq) error {
 	if req.Type == "local" {
 		if req.Path == "" {
 			return fmt.Errorf("本地规则集路径必填")
+		}
+		cleaned := path.Clean(req.Path)
+		if path.Dir(cleaned) == "/etc/sing-box" && strings.HasSuffix(strings.ToLower(cleaned), ".json") {
+			return fmt.Errorf("本地 JSON 规则集不能直接放在 /etc/sing-box/ 目录（会被 sing-box -C 当作配置加载或在配置下发时被移走），请放到子目录如 /etc/sing-box/rule-sets/ 下")
 		}
 		req.URL = ""
 		req.DownloadDetour = ""

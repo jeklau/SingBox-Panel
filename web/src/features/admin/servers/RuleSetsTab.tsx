@@ -1,10 +1,11 @@
 import React, { useEffect, useRef, useState } from 'react'
 import { Button, Form, Input, Modal, Segmented, Select, Table, message } from '../../../ui'
-import { Trash2, Pencil } from 'lucide-react'
-import { createRuleSet, deleteRuleSet, updateRuleSet } from '../../../api'
-import { showConfigApplyResult } from '../../../configApply'
-import type { Outbound, RuleSet } from '../../../types'
+import { Check, Pencil, Plus, Trash2 } from 'lucide-react'
+import { createRuleSet, deleteRuleSet, installBuiltinRuleSets, updateRuleSet } from '../../../api'
+import { applyWithToast, showConfigApplyResult } from '../../../configApply'
+import type { BuiltinRuleSetPreset, Outbound, RuleSet } from '../../../types'
 import { MODAL_SM } from '../../../ui/modal'
+import { DEFAULT_BUILTIN_RULE_SETS } from './builtinRuleSets'
 
 // Keep the empty API value out of the selector without colliding with string tags.
 const DEFAULT_DOWNLOAD_DETOUR = 0
@@ -12,6 +13,7 @@ const DEFAULT_DOWNLOAD_DETOUR = 0
 interface RuleSetsTabProps {
   serverId: number
   ruleSets: RuleSet[]
+  builtinRuleSets?: BuiltinRuleSetPreset[]
   outbounds: Outbound[]
   onRefresh: () => void
   rawMode?: boolean
@@ -19,13 +21,43 @@ interface RuleSetsTabProps {
   createSignal?: number
 }
 
-export const RuleSetsTab: React.FC<RuleSetsTabProps> = ({ serverId, ruleSets, outbounds, onRefresh, rawMode, createSignal = 0 }) => {
+export const RuleSetsTab: React.FC<RuleSetsTabProps> = ({
+  serverId,
+  ruleSets,
+  builtinRuleSets,
+  outbounds,
+  onRefresh,
+  rawMode,
+  createSignal = 0,
+}) => {
   const [modalOpen, setModalOpen] = useState(false)
   const [editingRS, setEditingRS] = useState<RuleSet | null>(null)
   const [loading, setLoading] = useState(false)
+  const [installingPresets, setInstallingPresets] = useState(false)
+  const [presetDetour, setPresetDetour] = useState<string | typeof DEFAULT_DOWNLOAD_DETOUR>(DEFAULT_DOWNLOAD_DETOUR)
   const submitLock = useRef(false)
+  const presetLock = useRef(false)
   const [form] = Form.useForm()
   const [rsType, setRsType] = useState<'remote' | 'local'>('remote')
+
+  const presets = builtinRuleSets?.length ? builtinRuleSets : DEFAULT_BUILTIN_RULE_SETS
+  const installedTags = new Set(ruleSets.map((rs) => rs.tag))
+  const installedCount = presets.filter((preset) => installedTags.has(preset.tag)).length
+  const missingTags = presets.filter((preset) => !installedTags.has(preset.tag)).map((preset) => preset.tag)
+
+  const outboundTagSet = new Set(['direct', ...outbounds.map((outbound) => outbound.tag)])
+  const effectivePresetDetour = typeof presetDetour === 'string' && !outboundTagSet.has(presetDetour)
+    ? DEFAULT_DOWNLOAD_DETOUR
+    : presetDetour
+
+  const detourOptions = [
+    { value: DEFAULT_DOWNLOAD_DETOUR, label: '跟随默认出站' },
+    { value: 'direct', label: 'direct' },
+    ...outbounds.filter((outbound) => outbound.tag !== 'direct').map((outbound) => ({
+      value: outbound.tag,
+      label: outbound.tag,
+    })),
+  ]
 
   const openCreateModal = () => {
     setEditingRS(null)
@@ -53,6 +85,24 @@ export const RuleSetsTab: React.FC<RuleSetsTabProps> = ({ serverId, ruleSets, ou
       download_detour: rs.download_detour ?? '',
     })
     setModalOpen(true)
+  }
+
+  const handleInstallPresets = async (tags: string[]) => {
+    if (rawMode || presetLock.current || tags.length === 0) return
+    presetLock.current = true
+    setInstallingPresets(true)
+    try {
+      const download_detour = effectivePresetDetour === DEFAULT_DOWNLOAD_DETOUR ? '' : effectivePresetDetour
+      const saved = await applyWithToast(
+        `ruleset-presets-${serverId}`,
+        () => installBuiltinRuleSets(serverId, { tags, download_detour }),
+        '规则集下发中',
+      )
+      if (saved) onRefresh()
+    } finally {
+      presetLock.current = false
+      setInstallingPresets(false)
+    }
   }
 
   const handleSubmit = async () => {
@@ -157,6 +207,54 @@ export const RuleSetsTab: React.FC<RuleSetsTabProps> = ({ serverId, ruleSets, ou
 
   return (
     <div>
+      <section className="sd-builtins" aria-label="内置规则集">
+        <div className="sd-builtins-head">
+          <div className="sd-builtins-title">
+            <span>内置规则集</span>
+            <small>已添加 {installedCount}/{presets.length}</small>
+          </div>
+          <div className="sd-builtins-actions">
+            <Select
+              size="small"
+              aria-label="内置规则集下载出站"
+              value={effectivePresetDetour}
+              disabled={rawMode || installingPresets}
+              popupMatchSelectWidth={false}
+              onChange={(value) => setPresetDetour(value)}
+              options={detourOptions}
+            />
+            <Button
+              size="small"
+              disabled={rawMode || missingTags.length === 0}
+              loading={installingPresets}
+              onClick={() => void handleInstallPresets(missingTags)}
+            >
+              {missingTags.length === 0 ? '已全部添加' : '添加全部内置'}
+            </Button>
+          </div>
+        </div>
+        <div className="sd-builtins-list">
+          {presets.map((preset) => {
+            const added = installedTags.has(preset.tag)
+            return (
+              <button
+                key={preset.tag}
+                type="button"
+                className={`sd-builtin-chip${added ? ' is-added' : ''}`}
+                disabled={rawMode || added || installingPresets}
+                title={added ? `${preset.tag} 已添加` : `点击添加 ${preset.tag}（${preset.url}）`}
+                aria-label={added ? `${preset.tag} 已添加` : `添加内置规则集 ${preset.tag}`}
+                onClick={() => void handleInstallPresets([preset.tag])}
+              >
+                {added ? <Check aria-hidden="true" /> : <Plus aria-hidden="true" />}
+                <span className="mono">{preset.tag}</span>
+                <span className="sd-builtin-chip-label">{preset.label}</span>
+              </button>
+            )
+          })}
+        </div>
+      </section>
+
       <Table dataSource={ruleSets} columns={columns} rowKey="id" locale={{ emptyText: '暂无规则集' }} />
 
       <Modal
@@ -207,16 +305,7 @@ export const RuleSetsTab: React.FC<RuleSetsTabProps> = ({ serverId, ruleSets, ou
                 getValueProps={(value: string | undefined) => ({ value: value || DEFAULT_DOWNLOAD_DETOUR })}
                 getValueFromEvent={(value: string | typeof DEFAULT_DOWNLOAD_DETOUR) => value === DEFAULT_DOWNLOAD_DETOUR ? '' : value}
               >
-                <Select
-                  options={[
-                    { value: DEFAULT_DOWNLOAD_DETOUR, label: '跟随默认出站' },
-                    { value: 'direct', label: 'direct' },
-                    ...outbounds.filter((outbound) => outbound.tag !== 'direct').map((outbound) => ({
-                      value: outbound.tag,
-                      label: outbound.tag,
-                    })),
-                  ]}
-                />
+                <Select options={detourOptions} />
               </Form.Item>
             </>
           ) : (

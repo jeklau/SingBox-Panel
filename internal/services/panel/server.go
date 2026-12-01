@@ -203,6 +203,7 @@ func (a *App) routes() *gin.Engine {
 
 		admin.GET("/servers/:id/rulesets", a.listRuleSets)
 		admin.POST("/servers/:id/rulesets", a.createRuleSet)
+		admin.POST("/servers/:id/rulesets/presets", a.installBuiltinRuleSets)
 		admin.PUT("/servers/:id/rulesets/:rulesetID", a.updateRuleSet)
 		admin.DELETE("/servers/:id/rulesets/:rulesetID", a.deleteRuleSet)
 

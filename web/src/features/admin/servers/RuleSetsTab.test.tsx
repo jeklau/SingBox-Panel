@@ -1,16 +1,21 @@
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { RuleSetsTab } from './RuleSetsTab'
-import { createRuleSet, updateRuleSet } from '../../../api'
+import { createRuleSet, installBuiltinRuleSets, updateRuleSet } from '../../../api'
+import { DEFAULT_BUILTIN_RULE_SETS } from './builtinRuleSets'
 import type { Outbound, RuleSet } from '../../../types'
 
 vi.mock('../../../api', () => ({
   createRuleSet: vi.fn(),
   updateRuleSet: vi.fn(),
   deleteRuleSet: vi.fn(),
+  installBuiltinRuleSets: vi.fn(),
   errMsg: (error: Error) => error.message,
 }))
-vi.mock('../../../configApply', () => ({ showConfigApplyResult: vi.fn() }))
+vi.mock('../../../configApply', () => ({
+  applyWithToast: async (_key: string, action: () => Promise<unknown>) => { await action(); return true },
+  showConfigApplyResult: vi.fn(),
+}))
 
 const ruleSet: RuleSet = {
   id: 5, server_id: 1, tag: 'geosite-cn', type: 'remote', format: 'binary',
@@ -22,6 +27,7 @@ const outbounds: Outbound[] = ['proxy', '0'].map((tag, index) => ({
 
 const originalScrollIntoView = Object.getOwnPropertyDescriptor(Element.prototype, 'scrollIntoView')
 beforeEach(() => {
+  vi.clearAllMocks()
   vi.stubGlobal('matchMedia', () => ({ matches: false, addListener: vi.fn(), removeListener: vi.fn(), addEventListener: vi.fn(), removeEventListener: vi.fn() }))
   vi.stubGlobal('ResizeObserver', class {
     observe() {}
@@ -31,6 +37,7 @@ beforeEach(() => {
   Object.defineProperty(Element.prototype, 'scrollIntoView', { configurable: true, writable: true, value: vi.fn() })
   vi.mocked(updateRuleSet).mockResolvedValue({ apply_state: 'pending' } as Awaited<ReturnType<typeof updateRuleSet>>)
   vi.mocked(createRuleSet).mockResolvedValue({ apply_state: 'pending' } as Awaited<ReturnType<typeof createRuleSet>>)
+  vi.mocked(installBuiltinRuleSets).mockResolvedValue({ rulesets: [], apply_state: 'applied' } as Awaited<ReturnType<typeof installBuiltinRuleSets>>)
 })
 afterEach(() => {
   cleanup()
@@ -107,5 +114,55 @@ describe('rule-set download routing', () => {
     expect(vi.mocked(createRuleSet).mock.calls[0]).toEqual([1, expect.objectContaining({
       tag: ruleSet.tag, url: ruleSet.url, download_detour: detour,
     })])
+  })
+})
+
+describe('built-in rule-set presets', () => {
+  it('installs a single built-in rule set with the default outbound', async () => {
+    const onRefresh = vi.fn()
+    render(<RuleSetsTab serverId={1} ruleSets={[]} outbounds={outbounds} onRefresh={onRefresh} />)
+    expect(screen.getByText('已添加 0/6')).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: '添加内置规则集 geosite-category-ai-!cn' }))
+    await waitFor(() => expect(installBuiltinRuleSets).toHaveBeenCalledWith(1, {
+      tags: ['geosite-category-ai-!cn'],
+      download_detour: '',
+    }))
+    expect(onRefresh).toHaveBeenCalledOnce()
+  })
+
+  it('batch installs missing built-ins with a chosen download detour and disables installed chips', async () => {
+    const onRefresh = vi.fn()
+    const installed: RuleSet[] = [
+      { ...ruleSet, id: 10, tag: 'geosite-category-ai-!cn' },
+      { ...ruleSet, id: 11, tag: 'geosite-apple' },
+    ]
+    render(<RuleSetsTab serverId={1} ruleSets={installed} outbounds={outbounds} onRefresh={onRefresh} />)
+    expect(screen.getByText('已添加 2/6')).toBeTruthy()
+    expect((screen.getByRole('button', { name: 'geosite-category-ai-!cn 已添加' }) as HTMLButtonElement).disabled).toBe(true)
+
+    fireEvent.click(screen.getByLabelText('内置规则集下载出站'))
+    fireEvent.click(await screen.findByRole('option', { name: 'proxy' }))
+    fireEvent.click(screen.getByRole('button', { name: '添加全部内置' }))
+
+    await waitFor(() => expect(installBuiltinRuleSets).toHaveBeenCalledWith(1, {
+      tags: ['geosite-telegram', 'geoip-telegram', 'geosite-google', 'geoip-google'],
+      download_detour: 'proxy',
+    }))
+    expect(onRefresh).toHaveBeenCalledOnce()
+  })
+
+  it('disables batch install when all built-in presets are already installed', () => {
+    const allInstalled: RuleSet[] = DEFAULT_BUILTIN_RULE_SETS.map((preset, index) => ({
+      id: index + 1,
+      server_id: 1,
+      tag: preset.tag,
+      type: preset.type,
+      format: preset.format,
+      url: preset.url,
+      update_interval: preset.update_interval,
+    }))
+    render(<RuleSetsTab serverId={1} ruleSets={allInstalled} outbounds={outbounds} onRefresh={vi.fn()} />)
+    expect(screen.getByText('已添加 6/6')).toBeTruthy()
+    expect((screen.getByRole('button', { name: '已全部添加' }) as HTMLButtonElement).disabled).toBe(true)
   })
 })

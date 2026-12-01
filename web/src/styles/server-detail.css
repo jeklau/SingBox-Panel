@@ -15,3 +15,18 @@
 .sd-drag.rule-drag-handle:focus-visible { outline: 2px solid var(--console-focus); }
 .sd-final { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-top: 12px; padding: 10px 16px; border: 1px dashed var(--console-border-strong); border-radius: var(--app-radius); color: var(--console-muted); font-size: 13px; }
 .sd-final .ui-select { min-width: 160px; font-family: var(--app-mono); }
+.sd-builtins { margin-bottom: 14px; padding: 12px 16px; border: 1px solid var(--console-border); border-radius: var(--app-radius); background: var(--console-surface); }
+.sd-builtins-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px 12px; margin-bottom: 10px; }
+.sd-builtins-title { display: inline-flex; align-items: baseline; gap: 8px; font-size: 13px; font-weight: 500; color: var(--console-ink); }
+.sd-builtins-title small { font-weight: 400; font-size: 12px; color: var(--console-faint); }
+.sd-builtins-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.sd-builtins-actions .ui-select { min-width: 144px; font-family: var(--app-mono); }
+.sd-builtins-list { display: flex; flex-wrap: wrap; gap: 8px; }
+.sd-builtin-chip { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px; max-width: 100%; padding: 4px 10px; border: 1px solid var(--console-border); border-radius: 6px; background: transparent; color: var(--console-ink); font-size: 12px; line-height: 18px; cursor: pointer; transition: background-color 120ms ease, border-color 120ms ease; }
+.sd-builtin-chip:hover:not(:disabled) { background: var(--console-hover); border-color: var(--console-border-strong); }
+.sd-builtin-chip:focus-visible { outline: 2px solid var(--console-focus); outline-offset: 1px; }
+.sd-builtin-chip:disabled { cursor: default; opacity: 0.65; }
+.sd-builtin-chip.is-added { border-style: dashed; color: var(--console-muted); }
+.sd-builtin-chip .mono { font-family: var(--app-mono); overflow-wrap: anywhere; }
+.sd-builtin-chip-label { color: var(--console-faint); }
+.sd-builtin-chip svg { width: 13px; height: 13px; flex-shrink: 0; color: var(--console-faint); }

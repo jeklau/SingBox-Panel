@@ -314,7 +314,9 @@ func (a *App) validateRule(db *gorm.DB, serverID uint, raw json.RawMessage, outb
 	ruleSetSet := stringSet(ruleSets)
 	for _, tag := range rule.RuleSet {
 		if !ruleSetSet[tag] {
-			return fmt.Errorf("规则引用的规则集 %q 不存在", tag)
+			if _, isBuiltin := lookupBuiltinRuleSet(tag); !isBuiltin {
+				return fmt.Errorf("规则引用的规则集 %q 不存在", tag)
+			}
 		}
 	}
 	return nil

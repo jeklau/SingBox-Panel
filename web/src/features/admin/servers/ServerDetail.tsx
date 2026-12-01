@@ -34,7 +34,7 @@ import {
   installSingbox,
   isCanceledRequest,
   listOutbounds,
-  listRuleSets,
+  listRuleSetCatalog,
   listRules,
   remoteConfig,
   reorderRules,
@@ -49,10 +49,11 @@ import {
 } from '../../../api'
 import type { ImportSummary, OutboundTest } from '../../../api'
 import { applyWithToast, isConfigApplyResult, showConfigApplyResult } from '../../../configApply'
-import type { Inbound, Outbound, RouteRule, RuleSet, Server } from '../../../types'
+import type { BuiltinRuleSetPreset, Inbound, Outbound, RouteRule, RuleSet, Server } from '../../../types'
 import InboundForm from './InboundForm'
 import { OutboundForm, RuleForm } from './RoutingForms'
 import { RuleSetsTab } from './RuleSetsTab'
+import { DEFAULT_BUILTIN_RULE_SETS } from './builtinRuleSets'
 import { ConfigEditorModal, ImportPreviewModal, InstallSingboxModal } from './ServerDialogs'
 import { NodeFormatsExportModal } from './NodeFormatsModal'
 import { ServerOverviewCard } from './ServerOverviewCard'
@@ -109,6 +110,7 @@ export default function ServerDetail() {
   const [outbounds, setOutbounds] = useState<Outbound[]>([])
   const [rules, setRules] = useState<RouteRule[]>([])
   const [ruleSets, setRuleSets] = useState<RuleSet[]>([])
+  const [builtinRuleSets, setBuiltinRuleSets] = useState<BuiltinRuleSetPreset[]>(DEFAULT_BUILTIN_RULE_SETS)
   const [obOpen, setObOpen] = useState(false)
   const [obEditing, setObEditing] = useState<Outbound | null>(null)
   const [ruleOpen, setRuleOpen] = useState(false)
@@ -178,10 +180,10 @@ export default function ServerDetail() {
       setServer(d.server)
       setInstall(d.install_command)
       setPublicURL(d.public_url)
-      const [outboundRows, ruleRows, ruleSetRows] = await Promise.allSettled([
+      const [outboundRows, ruleRows, ruleSetCatalog] = await Promise.allSettled([
         listOutbounds(targetSID, controller.signal),
         listRules(targetSID, controller.signal),
-        listRuleSets(targetSID, controller.signal),
+        listRuleSetCatalog(targetSID, controller.signal),
       ])
       if (generation !== loadGenerationRef.current || currentSIDRef.current !== targetSID) return
       if (outboundRows.status === 'fulfilled') setOutbounds(outboundRows.value)
@@ -189,11 +191,16 @@ export default function ServerDetail() {
         ruleOrderRef.current = ruleRows.value
         setRules(ruleRows.value)
       }
-      if (ruleSetRows.status === 'fulfilled') setRuleSets(ruleSetRows.value)
+      if (ruleSetCatalog.status === 'fulfilled') {
+        setRuleSets(ruleSetCatalog.value.rulesets)
+        if (ruleSetCatalog.value.builtins.length > 0) {
+          setBuiltinRuleSets(ruleSetCatalog.value.builtins)
+        }
+      }
       const failures = [
         outboundRows.status === 'rejected' ? `出站：${errMsg(outboundRows.reason)}` : '',
         ruleRows.status === 'rejected' ? `规则：${errMsg(ruleRows.reason)}` : '',
-        ruleSetRows.status === 'rejected' ? `规则集：${errMsg(ruleSetRows.reason)}` : '',
+        ruleSetCatalog.status === 'rejected' ? `规则集：${errMsg(ruleSetCatalog.reason)}` : '',
       ].filter(Boolean)
       setSectionError(failures.length > 0 ? failures.join('；') : null)
     } catch (error) {
@@ -321,6 +328,7 @@ export default function ServerDetail() {
     setRules([])
     ruleOrderRef.current = []
     setRuleSets([])
+    setBuiltinRuleSets(DEFAULT_BUILTIN_RULE_SETS)
     setRefreshing(false)
     setCfgOpen(false)
     setCfgText('')
@@ -931,6 +939,7 @@ export default function ServerDetail() {
       key={sid}
       serverId={sid}
       ruleSets={ruleSets}
+      builtinRuleSets={builtinRuleSets}
       outbounds={outbounds}
       onRefresh={loadCurrentServer}
       rawMode={rawMode}
@@ -1014,6 +1023,7 @@ export default function ServerDetail() {
         outboundTags={outboundTags}
         inboundTags={inboundTags}
         ruleSets={ruleSets}
+        builtinRuleSets={builtinRuleSets}
         open={ruleOpen}
         onClose={() => setRuleOpen(false)}
         onSaved={loadCurrentServer}

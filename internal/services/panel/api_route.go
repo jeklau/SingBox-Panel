@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"gorm.io/gorm"
 
 	"github.com/hann0w0/singbox-panel/internal/domain/model"
 	"github.com/hann0w0/singbox-panel/internal/domain/protocol"
@@ -382,11 +383,11 @@ func (a *App) createRule(c *gin.Context) {
 		ServerID: id, Match: model.JSONText(req.Match),
 		Outbound: strings.TrimSpace(req.Outbound), Enabled: enabled,
 	}
+	var ri singbox.RuleInput
+	_ = json.Unmarshal(req.Match, &ri)
 	if req.Sort != nil {
 		r.Sort = *req.Sort
 	} else {
-		var ri singbox.RuleInput
-		_ = json.Unmarshal(req.Match, &ri)
 		isTargeted := ruleHasMatch(ri)
 
 		if isTargeted {
@@ -403,7 +404,12 @@ func (a *App) createRule(c *gin.Context) {
 	if req.Remark != nil {
 		r.Remark = *req.Remark
 	}
-	if err := a.db.Create(r).Error; err != nil {
+	if err := a.db.Transaction(func(tx *gorm.DB) error {
+		if _, err := ensureBuiltinRuleSets(tx, id, ri.RuleSet, ""); err != nil {
+			return err
+		}
+		return tx.Create(r).Error
+	}); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
@@ -445,6 +451,8 @@ func (a *App) updateRule(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
+	var ri singbox.RuleInput
+	_ = json.Unmarshal(nextMatch, &ri)
 	if req.Sort != nil {
 		r.Sort = *req.Sort
 	}
@@ -456,7 +464,12 @@ func (a *App) updateRule(c *gin.Context) {
 	if req.Enabled != nil {
 		r.Enabled = *req.Enabled
 	}
-	if err := a.db.Save(&r).Error; err != nil {
+	if err := a.db.Transaction(func(tx *gorm.DB) error {
+		if _, err := ensureBuiltinRuleSets(tx, sid, ri.RuleSet, ""); err != nil {
+			return err
+		}
+		return tx.Save(&r).Error
+	}); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
@@ -562,7 +575,62 @@ func (a *App) listRuleSets(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{"rulesets": rows})
+	c.JSON(http.StatusOK, gin.H{"rulesets": rows, "builtins": builtinRuleSetPresets})
+}
+
+type installBuiltinRuleSetsReq struct {
+	Tags           []string `json:"tags"`
+	DownloadDetour string   `json:"download_detour"`
+}
+
+func (a *App) installBuiltinRuleSets(c *gin.Context) {
+	id, ok := uintParam(c, "id")
+	if !ok {
+		return
+	}
+	unlockOperation := a.lockServerOperation(id)
+	defer unlockOperation()
+	if !a.requireManagedMode(c, id) {
+		return
+	}
+	var req installBuiltinRuleSetsReq
+	if !bindOptionalJSON(c, &req) {
+		return
+	}
+	req.DownloadDetour = strings.TrimSpace(req.DownloadDetour)
+	if err := a.validateRuleSetDetour(id, req.DownloadDetour); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	tags := make([]string, 0, len(builtinRuleSetPresets))
+	if len(req.Tags) == 0 {
+		for _, preset := range builtinRuleSetPresets {
+			tags = append(tags, preset.Tag)
+		}
+	} else {
+		for _, rawTag := range req.Tags {
+			tag := strings.TrimSpace(rawTag)
+			if _, ok := lookupBuiltinRuleSet(tag); !ok {
+				c.JSON(http.StatusBadRequest, gin.H{"error": fmt.Sprintf("未知的内置规则集 %q", rawTag)})
+				return
+			}
+			tags = append(tags, tag)
+		}
+	}
+	var created []model.RuleSet
+	if err := a.db.Transaction(func(tx *gorm.DB) error {
+		var err error
+		created, err = ensureBuiltinRuleSets(tx, id, tags, req.DownloadDetour)
+		return err
+	}); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	if len(created) == 0 {
+		c.JSON(http.StatusOK, gin.H{"rulesets": []model.RuleSet{}, "apply_state": ConfigApplied})
+		return
+	}
+	a.applyConfigAndRespond(c, id, gin.H{"rulesets": created})
 }
 
 type ruleSetReq struct {

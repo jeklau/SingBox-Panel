@@ -317,6 +317,16 @@ export interface RuleSet {
   updated_at?: string
 }
 
+export interface BuiltinRuleSetPreset {
+  tag: string
+  group: string
+  label: string
+  type: 'remote' | 'local'
+  format: 'binary' | 'source'
+  url: string
+  update_interval: string
+}
+
 export interface Inbound {
   id: number
   server_id: number

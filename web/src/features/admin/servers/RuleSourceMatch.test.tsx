@@ -81,4 +81,43 @@ describe('rule-set IP match direction', () => {
     expect(match).not.toHaveProperty('rule_set_ip_cidr_match_source')
     expect(match.inbound).toEqual(['dmit-in'])
   })
+
+  it('offers built-in rule sets alongside multiple inbound tags even when no rule sets exist yet', async () => {
+    render(
+      <RuleForm
+        serverId={1}
+        rule={null}
+        outboundTags={['us-out']}
+        inboundTags={['dmit-in', 'hk-in']}
+        ruleSets={[]}
+        open
+        onClose={vi.fn()}
+        onSaved={vi.fn()}
+      />,
+    )
+    fireEvent.click(await screen.findByLabelText(/目标出站/))
+    fireEvent.click(await screen.findByRole('option', { name: 'us-out' }))
+    await waitFor(() => expect(screen.queryByRole('option', { name: 'us-out' })).toBeNull())
+    await new Promise((resolve) => setTimeout(resolve, 0))
+
+    fireEvent.click(screen.getByRole('checkbox', { name: '入站来源' }))
+    fireEvent.click(screen.getByRole('combobox', { name: /入站来源/ }))
+    fireEvent.click(await screen.findByRole('option', { name: 'dmit-in' }))
+    fireEvent.click(await screen.findByRole('option', { name: 'hk-in' }))
+
+    fireEvent.click(screen.getByRole('checkbox', { name: '规则集' }))
+    fireEvent.click(screen.getByRole('combobox', { name: /规则集/ }))
+    fireEvent.click(await screen.findByRole('option', { name: 'geosite-category-ai-!cn（内置）' }))
+    fireEvent.click(await screen.findByRole('option', { name: 'geosite-telegram（内置）' }))
+
+    fireEvent.click(screen.getByRole('button', { name: '创建' }))
+    await waitFor(() => expect(createRule).toHaveBeenCalledWith(1, expect.objectContaining({
+      outbound: 'us-out',
+      match: {
+        action: 'route',
+        inbound: ['dmit-in', 'hk-in'],
+        rule_set: ['geosite-category-ai-!cn', 'geosite-telegram'],
+      },
+    })))
+  })
 })

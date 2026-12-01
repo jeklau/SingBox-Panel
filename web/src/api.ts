@@ -11,6 +11,7 @@ import type {
   RouteRule,
   RuleMatch,
   RuleSet,
+  BuiltinRuleSetPreset,
   Server,
   StatusData,
   TrafficRange,
@@ -272,6 +273,14 @@ export interface RuleSetBody {
 }
 export const listRuleSets = (serverId: number, signal?: AbortSignal) =>
   http.get<{ rulesets: RuleSet[] }>(`/api/admin/servers/${serverId}/rulesets`, { signal }).then((r) => r.data.rulesets)
+export const listRuleSetCatalog = (serverId: number, signal?: AbortSignal) =>
+  http
+    .get<{ rulesets: RuleSet[]; builtins?: BuiltinRuleSetPreset[] }>(`/api/admin/servers/${serverId}/rulesets`, { signal })
+    .then((r) => ({ rulesets: r.data.rulesets || [], builtins: r.data.builtins || [] }))
+export const installBuiltinRuleSets = (serverId: number, body: { tags?: string[]; download_detour?: string }) =>
+  http
+    .post<{ rulesets: RuleSet[] } & ConfigApplyResult>(`/api/admin/servers/${serverId}/rulesets/presets`, body)
+    .then((r) => r.data)
 export const createRuleSet = (serverId: number, body: RuleSetBody) =>
   http.post<{ ruleset: RuleSet } & ConfigApplyResult>(`/api/admin/servers/${serverId}/rulesets`, body).then((r) => r.data)
 export const updateRuleSet = (serverId: number, id: number, body: RuleSetBody) =>

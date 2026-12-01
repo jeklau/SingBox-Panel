@@ -7,7 +7,7 @@ import {
   updateRule,
 } from '../../../api'
 import { applyWithToast } from '../../../configApply'
-import type { Outbound, OutboundType, RouteRule, RuleMatch, RuleSet } from '../../../types'
+import type { BuiltinRuleSetPreset, Outbound, OutboundType, RouteRule, RuleMatch, RuleSet } from '../../../types'
 import { randomBase64, randomHex, randomUUID, SHADOWSOCKS_METHODS, ss2022KeyLen } from '../../../util'
 import { buildOutboundBody, TLS_REQUIRED_OUT, TRANSPORT_OUT, transportHost } from '../../../outboundForm'
 import { FormGroup, scrollToFirstError } from './InboundForm'
@@ -15,6 +15,7 @@ import '../../../styles/forms.css'
 import { MODAL_MD } from '../../../ui/modal'
 import { OutboundImport, type NodeImportMode } from './OutboundImport'
 import { Pills } from '../../../ui/Page'
+import { DEFAULT_BUILTIN_RULE_SETS } from './builtinRuleSets'
 
 const OUT_TYPES: { value: OutboundType; label: string }[] = [
   { value: 'shadowsocks', label: 'Shadowsocks' },
@@ -588,6 +589,7 @@ export function RuleForm({
   outboundTags,
   inboundTags,
   ruleSets,
+  builtinRuleSets,
   open,
   onClose,
   onSaved,
@@ -597,6 +599,7 @@ export function RuleForm({
   outboundTags: string[]
   inboundTags: string[]
   ruleSets?: RuleSet[]
+  builtinRuleSets?: BuiltinRuleSetPreset[]
   open: boolean
   onClose: () => void
   onSaved: () => void
@@ -608,6 +611,13 @@ export function RuleForm({
   const action = Form.useWatch('action', form) || 'route'
   const matchFields = (Form.useWatch('match_fields', form) || []) as MatchField[]
   const showMatchField = (field: MatchField) => matchFields.includes(field)
+  const installedRuleSetTags = new Set((ruleSets || []).map((rs) => rs.tag))
+  const ruleSetOptions = [
+    ...(ruleSets || []).map((rs) => ({ label: rs.tag, value: rs.tag })),
+    ...(builtinRuleSets?.length ? builtinRuleSets : DEFAULT_BUILTIN_RULE_SETS)
+      .filter((preset) => !installedRuleSetTags.has(preset.tag))
+      .map((preset) => ({ label: `${preset.tag}（内置）`, value: preset.tag })),
+  ]
 
   useLayoutEffect(() => {
     submitSessionRef.current += 1
@@ -847,12 +857,18 @@ export function RuleForm({
 
             {showMatchField('rule_set') && (
               <>
-                <Form.Item name="rule_set" label="规则集" rules={[{ required: true, message: '请选择至少一个规则集' }]} className="fm-full">
+                <Form.Item
+                  name="rule_set"
+                  label="规则集"
+                  extra="选择内置规则集保存后会自动加入当前节点"
+                  rules={[{ required: true, message: '请选择至少一个规则集' }]}
+                  className="fm-full"
+                >
                   <Select
                     mode="multiple"
                     allowClear
-                    placeholder={ruleSets?.length ? '选择规则集' : '暂无规则集'}
-                    options={(ruleSets || []).map((rs) => ({ label: rs.tag, value: rs.tag }))}
+                    placeholder={ruleSetOptions.length ? '选择规则集' : '暂无规则集'}
+                    options={ruleSetOptions}
                   />
                 </Form.Item>
                 <Form.Item

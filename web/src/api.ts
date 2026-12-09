@@ -125,7 +125,7 @@ interface ServerBody {
 export const listServers = (signal?: AbortSignal) =>
   http.get<{ servers: Server[]; latest_agent_version: string }>('/api/admin/servers', { signal }).then((r) => r.data.servers)
 export const getServersMeta = (signal?: AbortSignal) =>
-  http.get<{ servers: Server[]; latest_agent_version: string }>('/api/admin/servers', { signal }).then((r) => r.data)
+  http.get<{ servers: Server[]; latest_agent_version: string; users_total?: number }>('/api/admin/servers', { signal }).then((r) => r.data)
 export const createServer = (body: ServerBody) =>
   http.post<{ server: Server; install_command: string; public_url: string }>('/api/admin/servers', body).then((r) => r.data)
 export const getServer = (id: number, signal?: AbortSignal) =>

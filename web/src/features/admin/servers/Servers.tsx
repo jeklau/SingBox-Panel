@@ -2,7 +2,7 @@ import { useEffect, useRef, useState, type DragEvent, type PointerEvent as React
 import { Button, Dropdown, Form, Grid, Input, Modal, Segmented, Select, Typography, message } from '../../../ui'
 import { ChevronDown, Pencil, GripVertical, Ellipsis, Plus, Search } from 'lucide-react'
 import { useNavigate } from 'react-router-dom'
-import { createServer, deleteServer, errMsg, getOverview, getServersMeta, installSingbox, isCanceledRequest, updateAllAgents, updateServer, updateServerOrder } from '../../../api'
+import { createServer, deleteServer, errMsg, getServersMeta, installSingbox, isCanceledRequest, updateAllAgents, updateServer, updateServerOrder } from '../../../api'
 import type { Server } from '../../../types'
 import { formatBytes } from '../../../util'
 import { RequestState } from '../../../components/RequestState'
@@ -126,6 +126,9 @@ export default function Servers() {
         if (res.latest_agent_version) {
           setLatestAgentVer(res.latest_agent_version)
         }
+        if (typeof res.users_total === 'number') {
+          setUsersTotal(res.users_total)
+        }
       })
       .catch((e) => {
         if (generation === loadRef.current.generation && !controller.signal.aborted && !isCanceledRequest(e)) setLoadError(errMsg(e))
@@ -136,23 +139,21 @@ export default function Servers() {
           setLoading(false)
         }
       })
-    getOverview(controller.signal)
-      .then((o) => {
-        if (generation === loadRef.current.generation) setUsersTotal(o.users_total)
-      })
-      .catch(() => {
-        // Only feeds the summary strip; the list does not depend on it.
-      })
   }
   useEffect(() => {
     load()
     // Online state, rates and versions change on their own; keep them fresh
-    // without the user pressing refresh. Skip while a drag is in progress.
+    // without the user pressing refresh. Skip while dragging or tab is hidden.
     const timer = window.setInterval(() => {
-      if (pointerDragRef.current === null && !sorting) load(true)
+      if (!document.hidden && pointerDragRef.current === null && !sorting) load(true)
     }, 10000)
+    const onVisibilityChange = () => {
+      if (!document.hidden && pointerDragRef.current === null && !sorting) load(true)
+    }
+    document.addEventListener('visibilitychange', onVisibilityChange)
     return () => {
       window.clearInterval(timer)
+      document.removeEventListener('visibilitychange', onVisibilityChange)
       loadRef.current.generation++
       loadRef.current.controller?.abort()
     }

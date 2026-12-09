@@ -15,7 +15,7 @@ const server = {
   id: 2, name: 'Frankfurt', address: 'fra.example.com', remark: 'Backup exit',
   online: false, traffic_reset_day: 1,
 } as Server
-const metadata = (servers: Server[]) => ({ servers, latest_agent_version: 'v1.0.7' })
+const metadata = (servers: Server[]) => ({ servers, latest_agent_version: 'v1.0.7', users_total: 0 })
 
 beforeEach(() => {
   vi.resetAllMocks()

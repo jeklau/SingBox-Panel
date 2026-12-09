@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -26,9 +27,14 @@ const (
 	trafficStorageBucket   = time.Minute
 	trafficHourlyBucket    = time.Hour
 	maxTrafficQueryRows    = 100000
-	// trafficFlushInterval bounds how much accounted traffic a crash can lose
-	// while keeping database writes independent of the 3s Agent report rate.
+	// trafficFlushInterval bounds how much legacy v1 accounted traffic a crash
+	// can lose while keeping database writes independent of the 3s Agent rate.
 	trafficFlushInterval = 15 * time.Second
+	// trafficV2FlushInterval coalesces acknowledged v2 TrafficReports across
+	// agents into a single group-commit transaction without adding noticeable
+	// acknowledgement latency.
+	trafficV2FlushInterval = 250 * time.Millisecond
+	trafficV2MaxBatch      = 64
 	// maxAgentClockSkew is how far an Agent's sample time may drift from the
 	// panel clock before the panel's own receive time is used instead.
 	maxAgentClockSkew = time.Minute
@@ -101,10 +107,10 @@ type trafficBucketDelta struct {
 	Value trafficBucketValue
 }
 
-// trafficWriter buffers bucket deltas in memory and writes them in one
-// transaction per flush. Node counters (the accounting baseline) are still
-// persisted on every report, so a crash loses at most one flush interval of
-// history but never double-counts.
+// trafficWriter buffers bucket deltas in memory and writes them in batches.
+// Legacy v1 deltas flush every 15s; acknowledged v2 reports are group-committed
+// every 250ms (or 64 reports) so agents still only receive TrafficAck after
+// durable database commit while collapsing per-agent write transactions.
 type trafficWriter struct {
 	db      *gorm.DB
 	mu      sync.Mutex
@@ -113,12 +119,19 @@ type trafficWriter struct {
 	flushMu sync.Mutex
 	// Per-user hourly deltas (traffic_users.go).
 	pendingUsers map[userBucketKey]userBucketValue
+	// Pending v2 timestamped reports waiting for group commit.
+	pendingV2 []v2TrafficPending
+	v2Signal  chan struct{}
+	running   atomic.Bool
+	// onUsersCommitted, if set, is invoked after per-user traffic rows commit.
+	onUsersCommitted func(map[userBucketKey]userBucketValue)
 }
 
 func newTrafficWriter(db *gorm.DB) *trafficWriter {
 	return &trafficWriter{
 		db: db, pending: map[trafficBucketKey]trafficBucketValue{}, dropped: map[uint]bool{},
 		pendingUsers: map[userBucketKey]userBucketValue{},
+		v2Signal:     make(chan struct{}, 1),
 	}
 }
 
@@ -153,13 +166,22 @@ func (w *trafficWriter) dropServer(serverID uint) {
 			delete(w.pendingUsers, key)
 		}
 	}
+	if len(w.pendingV2) > 0 {
+		kept := w.pendingV2[:0]
+		for _, item := range w.pendingV2 {
+			if item.serverID != serverID {
+				kept = append(kept, item)
+			}
+		}
+		w.pendingV2 = kept
+	}
 	w.dropped[serverID] = true
 }
 
 // record persists node counters immediately and buffers bucket history.
 func (w *trafficWriter) record(serverID uint, snapshot *protocol.TrafficSnapshot) error {
 	if snapshot != nil && snapshot.AccountingVersion >= 2 {
-		return recordTimestampedTraffic(w.db, serverID, snapshot, time.Now())
+		return w.recordV2(serverID, snapshot, nil)
 	}
 	w.mu.Lock()
 	delete(w.dropped, serverID)
@@ -179,9 +201,104 @@ func (w *trafficWriter) record(serverID uint, snapshot *protocol.TrafficSnapshot
 	return nil
 }
 
+// recordV2 validates a v2 traffic report and either enqueues it for the 250ms
+// group-commit writer (when run() is active) or commits it synchronously.
+// onAck is invoked strictly after the database transaction commits.
+func (w *trafficWriter) recordV2(serverID uint, snapshot *protocol.TrafficSnapshot, onAck func()) error {
+	if snapshot == nil || snapshot.Report == nil {
+		return nil
+	}
+	now := time.Now()
+	if err := validateTrafficReport(snapshot.Report, now); err != nil {
+		return err
+	}
+	w.mu.Lock()
+	delete(w.dropped, serverID)
+	if !w.running.Load() {
+		w.mu.Unlock()
+		resolved, err := recordTimestampedTrafficWithUsers(w.db, serverID, snapshot, now)
+		if err != nil {
+			return err
+		}
+		if len(resolved) > 0 && w.onUsersCommitted != nil {
+			w.onUsersCommitted(resolved)
+		}
+		if onAck != nil {
+			onAck()
+		}
+		return nil
+	}
+	w.pendingV2 = append(w.pendingV2, v2TrafficPending{
+		serverID:   serverID,
+		snapshot:   snapshot,
+		receivedAt: now,
+		onAck:      onAck,
+	})
+	shouldSignal := len(w.pendingV2) >= trafficV2MaxBatch
+	w.mu.Unlock()
+	if shouldSignal {
+		select {
+		case w.v2Signal <- struct{}{}:
+		default:
+		}
+	}
+	return nil
+}
+
+func (w *trafficWriter) flushV2() error {
+	w.flushMu.Lock()
+	defer w.flushMu.Unlock()
+	return w.flushV2Locked()
+}
+
+func (w *trafficWriter) flushV2Locked() error {
+	w.mu.Lock()
+	if len(w.pendingV2) == 0 {
+		w.mu.Unlock()
+		return nil
+	}
+	batch := w.pendingV2
+	w.pendingV2 = nil
+	w.mu.Unlock()
+
+	committed, resolvedUsers, err := commitTimestampedBatch(w.db, batch)
+	if err != nil {
+		log.Printf("traffic: group-commit batch (%d reports) fell back to per-report commit: %v", len(batch), err)
+		var firstErr error
+		for _, item := range batch {
+			resolved, itemErr := recordTimestampedTrafficWithUsers(w.db, item.serverID, item.snapshot, item.receivedAt)
+			if itemErr != nil {
+				if firstErr == nil {
+					firstErr = itemErr
+				}
+				log.Printf("traffic: record server %d: %v", item.serverID, itemErr)
+				continue
+			}
+			if len(resolved) > 0 && w.onUsersCommitted != nil {
+				w.onUsersCommitted(resolved)
+			}
+			if item.onAck != nil {
+				item.onAck()
+			}
+		}
+		return firstErr
+	}
+	if len(resolvedUsers) > 0 && w.onUsersCommitted != nil {
+		w.onUsersCommitted(resolvedUsers)
+	}
+	for _, item := range committed {
+		if item.onAck != nil {
+			item.onAck()
+		}
+	}
+	return nil
+}
+
 func (w *trafficWriter) flush() error {
 	w.flushMu.Lock()
 	defer w.flushMu.Unlock()
+	v2Err := w.flushV2Locked()
+
 	w.mu.Lock()
 	pending := w.pending
 	w.pending = map[trafficBucketKey]trafficBucketValue{}
@@ -192,9 +309,11 @@ func (w *trafficWriter) flush() error {
 		w.restoreUsers(pendingUsers)
 		// Node and port history below is independent; still write it.
 		log.Printf("traffic: flush per-user history: %v", err)
+	} else if len(pendingUsers) > 0 && w.onUsersCommitted != nil {
+		w.onUsersCommitted(pendingUsers)
 	}
 	if len(pending) == 0 {
-		return nil
+		return v2Err
 	}
 	deltas := make([]trafficBucketDelta, 0, len(pending))
 	for key, value := range pending {
@@ -205,17 +324,29 @@ func (w *trafficWriter) flush() error {
 		w.add(deltas)
 		return err
 	}
-	return nil
+	return v2Err
 }
 
 func (w *trafficWriter) run(ctx context.Context) {
-	ticker := time.NewTicker(trafficFlushInterval)
-	defer ticker.Stop()
+	w.running.Store(true)
+	defer w.running.Store(false)
+	v1Ticker := time.NewTicker(trafficFlushInterval)
+	v2Ticker := time.NewTicker(trafficV2FlushInterval)
+	defer v1Ticker.Stop()
+	defer v2Ticker.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-ticker.C:
+		case <-w.v2Signal:
+			if err := w.flushV2(); err != nil {
+				log.Printf("traffic: flush v2 batch: %v", err)
+			}
+		case <-v2Ticker.C:
+			if err := w.flushV2(); err != nil {
+				log.Printf("traffic: flush v2 batch: %v", err)
+			}
+		case <-v1Ticker.C:
 			if err := w.flush(); err != nil {
 				log.Printf("traffic: flush history: %v", err)
 			}
@@ -389,37 +520,54 @@ func trafficUpsertSet(db *gorm.DB, table string, connectionsMax bool) clause.Set
 
 var trafficConflictColumns = []clause.Column{{Name: "server_id"}, {Name: "inbound_id"}, {Name: "bucket"}}
 
-// writeTrafficBuckets upserts minute buckets and their hourly rollups.
+// writeTrafficBuckets upserts minute buckets and their hourly rollups in one transaction.
 func writeTrafficBuckets(db *gorm.DB, deltas []trafficBucketDelta) error {
-	minute := make([]model.TrafficRecord, 0, len(deltas))
-	hourlyByKey := map[trafficBucketKey]trafficBucketValue{}
+	if len(deltas) == 0 {
+		return nil
+	}
+	return db.Transaction(func(tx *gorm.DB) error {
+		return writeTrafficBucketsInTx(tx, deltas)
+	})
+}
+
+func writeTrafficBucketsInTx(tx *gorm.DB, deltas []trafficBucketDelta) error {
+	minuteByKey := make(map[trafficBucketKey]trafficBucketValue, len(deltas))
+	hourlyByKey := make(map[trafficBucketKey]trafficBucketValue, len(deltas))
 	for _, delta := range deltas {
 		if delta.Value.empty() {
 			continue
 		}
-		v := delta.Value
-		minute = append(minute, model.TrafficRecord{
-			ServerID: delta.Key.ServerID, InboundID: delta.Key.InboundID, Bucket: delta.Key.Bucket.UTC(),
-			Upload: v.Upload, Download: v.Download, UploadRate: v.UploadRate, DownloadRate: v.DownloadRate,
-			TCPConnections: v.TCPConnections, UDPConnections: v.UDPConnections,
-		})
-		hourKey := delta.Key
-		hourKey.Bucket = delta.Key.Bucket.UTC().Truncate(trafficHourlyBucket)
+		key := delta.Key
+		key.Bucket = delta.Key.Bucket.UTC()
+		mv := minuteByKey[key]
+		mv.merge(delta.Value)
+		minuteByKey[key] = mv
+
+		hourKey := key
+		hourKey.Bucket = key.Bucket.Truncate(trafficHourlyBucket)
 		hour := hourlyByKey[hourKey]
-		hour.Upload += v.Upload
-		hour.Download += v.Download
-		hour.UploadRate = maxUint64(hour.UploadRate, v.UploadRate)
-		hour.DownloadRate = maxUint64(hour.DownloadRate, v.DownloadRate)
-		if v.TCPConnections > hour.TCPConnections {
-			hour.TCPConnections = v.TCPConnections
+		hour.Upload += delta.Value.Upload
+		hour.Download += delta.Value.Download
+		hour.UploadRate = maxUint64(hour.UploadRate, delta.Value.UploadRate)
+		hour.DownloadRate = maxUint64(hour.DownloadRate, delta.Value.DownloadRate)
+		if delta.Value.TCPConnections > hour.TCPConnections {
+			hour.TCPConnections = delta.Value.TCPConnections
 		}
-		if v.UDPConnections > hour.UDPConnections {
-			hour.UDPConnections = v.UDPConnections
+		if delta.Value.UDPConnections > hour.UDPConnections {
+			hour.UDPConnections = delta.Value.UDPConnections
 		}
 		hourlyByKey[hourKey] = hour
 	}
-	if len(minute) == 0 {
+	if len(minuteByKey) == 0 {
 		return nil
+	}
+	minute := make([]model.TrafficRecord, 0, len(minuteByKey))
+	for key, v := range minuteByKey {
+		minute = append(minute, model.TrafficRecord{
+			ServerID: key.ServerID, InboundID: key.InboundID, Bucket: key.Bucket,
+			Upload: v.Upload, Download: v.Download, UploadRate: v.UploadRate, DownloadRate: v.DownloadRate,
+			TCPConnections: v.TCPConnections, UDPConnections: v.UDPConnections,
+		})
 	}
 	hourly := make([]model.TrafficHourly, 0, len(hourlyByKey))
 	for key, v := range hourlyByKey {
@@ -437,17 +585,15 @@ func writeTrafficBuckets(db *gorm.DB, deltas []trafficBucketDelta) error {
 		return trafficRowLess(hourly[i].ServerID, hourly[i].InboundID, hourly[i].Bucket, hourly[j].ServerID, hourly[j].InboundID, hourly[j].Bucket)
 	})
 
-	return db.Transaction(func(tx *gorm.DB) error {
-		if err := tx.Clauses(clause.OnConflict{Columns: trafficConflictColumns, DoUpdates: trafficUpsertSet(tx, "traffic_records", false)}).
-			CreateInBatches(&minute, 200).Error; err != nil {
-			return fmt.Errorf("upsert minute buckets: %w", err)
-		}
-		if err := tx.Clauses(clause.OnConflict{Columns: trafficConflictColumns, DoUpdates: trafficUpsertSet(tx, "traffic_hourly", true)}).
-			CreateInBatches(&hourly, 200).Error; err != nil {
-			return fmt.Errorf("upsert hourly buckets: %w", err)
-		}
-		return nil
-	})
+	if err := tx.Clauses(clause.OnConflict{Columns: trafficConflictColumns, DoUpdates: trafficUpsertSet(tx, "traffic_records", false)}).
+		CreateInBatches(&minute, 200).Error; err != nil {
+		return fmt.Errorf("upsert minute buckets: %w", err)
+	}
+	if err := tx.Clauses(clause.OnConflict{Columns: trafficConflictColumns, DoUpdates: trafficUpsertSet(tx, "traffic_hourly", true)}).
+		CreateInBatches(&hourly, 200).Error; err != nil {
+		return fmt.Errorf("upsert hourly buckets: %w", err)
+	}
+	return nil
 }
 
 func trafficRowLess(aServer, aInbound uint, aBucket time.Time, bServer, bInbound uint, bBucket time.Time) bool {
@@ -717,6 +863,9 @@ func (a *App) serverTraffic(c *gin.Context) {
 	).First(&server, serverID).Error; err != nil {
 		c.JSON(http.StatusNotFound, gin.H{"error": "server not found"})
 		return
+	}
+	if a.hub != nil {
+		a.hub.applyServerTelemetry(&server)
 	}
 	rangeName := c.DefaultQuery("range", "24h")
 	now := time.Now()

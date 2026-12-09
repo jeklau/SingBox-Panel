@@ -403,6 +403,7 @@ func (a *App) createBackupArchive() (archivePath, archiveName string, cleanup fu
 	}
 	cleanup = func() { _ = os.RemoveAll(snapDir) }
 	snapPath := filepath.Join(snapDir, "singbox-panel.db")
+	a.flushTraffic()
 	quoted := strings.ReplaceAll(snapPath, "'", "''")
 	if err := a.db.Exec("VACUUM INTO '" + quoted + "'").Error; err != nil {
 		cleanup()

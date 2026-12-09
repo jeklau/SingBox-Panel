@@ -120,6 +120,7 @@ func (a *App) adminOverview(c *gin.Context) {
 	nodes := make([]nodeBrief, 0, len(servers))
 	for i := range servers {
 		srv := &servers[i]
+		a.hub.applyServerTelemetry(srv)
 		nodes = append(nodes, nodeBrief{
 			ID: srv.ID, Name: srv.Name, Region: srv.Region,
 			Online:  a.hub.IsOnline(srv.ID),
@@ -225,6 +226,7 @@ func (a *App) listServers(c *gin.Context) {
 	releases := getLatestSingboxReleases()
 	latestAgentVersion := a.latestAgentVersion()
 	for i := range servers {
+		a.hub.applyServerTelemetry(&servers[i])
 		servers[i].Online = a.hub.IsOnline(servers[i].ID)
 		if !servers[i].Online {
 			servers[i].TrafficUploadRate, servers[i].TrafficDownloadRate = 0, 0
@@ -297,6 +299,7 @@ func (a *App) getServer(c *gin.Context) {
 		c.JSON(http.StatusNotFound, gin.H{"error": "server not found"})
 		return
 	}
+	a.hub.applyServerTelemetry(&srv)
 	srv.Online = a.hub.IsOnline(srv.ID)
 	if srv.SingboxInstalled && srv.SingboxVersion != "" {
 		releases := getLatestSingboxReleases()
@@ -450,6 +453,9 @@ func (a *App) deleteServer(c *gin.Context) {
 		if a.hub.live != nil {
 			a.hub.live.clearServer(id)
 		}
+		if a.hub.telemetry != nil {
+			a.hub.telemetry.delete(id)
+		}
 	}
 	unlockLogs := a.logSessionLocks.lock(id)
 	a.logSessionsMu.Lock()
@@ -535,6 +541,9 @@ func (a *App) uninstallSingbox(c *gin.Context) {
 	}).Error; err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error(), "output": res.Output})
 		return
+	}
+	if a.hub != nil {
+		a.hub.telemetry.setSingboxUninstalled(id)
 	}
 	c.JSON(http.StatusOK, gin.H{"ok": true, "output": res.Output})
 }

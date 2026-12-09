@@ -29,11 +29,12 @@ const (
 
 // Hub tracks live agent connections and brokers request/response commands.
 type Hub struct {
-	db    *gorm.DB
-	conns map[uint]*agentConn
-	mu    sync.RWMutex
-	live  *liveHub
-	state *keyedMutex[uint]
+	db        *gorm.DB
+	conns     map[uint]*agentConn
+	mu        sync.RWMutex
+	live      *liveHub
+	telemetry *liveTelemetryStore
+	state     *keyedMutex[uint]
 	// traffic buffers per-minute history and writes it in batches.
 	traffic *trafficWriter
 
@@ -48,7 +49,18 @@ type Hub struct {
 
 // NewHub builds a Hub bound to a database.
 func NewHub(db *gorm.DB) *Hub {
-	return &Hub{db: db, conns: map[uint]*agentConn{}, live: newLiveHub(), state: newKeyedMutex[uint](), traffic: newTrafficWriter(db)}
+	return &Hub{
+		db: db, conns: map[uint]*agentConn{}, live: newLiveHub(),
+		telemetry: newLiveTelemetryStore(), state: newKeyedMutex[uint](),
+		traffic: newTrafficWriter(db),
+	}
+}
+
+func (h *Hub) applyServerTelemetry(srv *model.Server) {
+	if h == nil || srv == nil {
+		return
+	}
+	h.telemetry.overlay(srv)
 }
 
 // agentConn is one live agent WebSocket connection.
@@ -117,10 +129,9 @@ func (h *Hub) unregister(ac *agentConn) {
 	}
 	h.mu.Unlock()
 	if removed {
+		now := time.Now()
+		h.telemetry.markOffline(ac.serverID, now)
 		touchServerSeen(h.db, ac.serverID, false)
-		if err := h.traffic.record(ac.serverID, nil); err != nil {
-			log.Printf("traffic: clear offline server %d: %v", ac.serverID, err)
-		}
 		h.live.publishTraffic(ac.serverID, nil)
 	}
 }
@@ -357,17 +368,33 @@ func (h *Hub) handleEvent(ac *agentConn, env protocol.Envelope) {
 	case protocol.EvtTraffic:
 		var e protocol.TrafficEvt
 		if env.Decode(&e) == nil && e.Traffic != nil {
-			if err := h.traffic.record(serverID, e.Traffic); err != nil {
-				log.Printf("traffic: record server %d: %v", serverID, err)
-				return
-			}
-			if report := e.Traffic.Report; e.Traffic.AccountingVersion >= 2 && report != nil {
-				ack, err := protocol.NewEnvelope(protocol.EvtTrafficAck, "", protocol.TrafficAck{Session: report.Session, Sequence: report.Sequence})
-				if err == nil {
-					select {
-					case ac.send <- ack:
-					default:
-					} // the Agent will retry an unacknowledged batch
+			now := time.Now()
+			h.telemetry.setTraffic(serverID, e.Traffic, now)
+			if e.Traffic.AccountingVersion >= 2 {
+				if report := e.Traffic.Report; report != nil {
+					session, seq := report.Session, report.Sequence
+					onAck := func() {
+						if !h.isCurrentConnection(serverID, ac) {
+							return
+						}
+						ack, err := protocol.NewEnvelope(protocol.EvtTrafficAck, "", protocol.TrafficAck{Session: session, Sequence: seq})
+						if err == nil {
+							select {
+							case ac.send <- ack:
+							case <-ac.done:
+							default:
+							} // the Agent will retry an unacknowledged batch
+						}
+					}
+					if err := h.traffic.recordV2(serverID, e.Traffic, onAck); err != nil {
+						log.Printf("traffic: record server %d: %v", serverID, err)
+						return
+					}
+				}
+			} else {
+				if err := h.traffic.record(serverID, e.Traffic); err != nil {
+					log.Printf("traffic: record server %d: %v", serverID, err)
+					return
 				}
 			}
 			// The live stream only needs node and port data; per-user deltas
@@ -403,6 +430,7 @@ func (h *Hub) onRegister(ac *agentConn, e protocol.RegisterEvt) {
 	}
 	serverID := ac.serverID
 	now := time.Now()
+	h.telemetry.setRegistered(serverID, now, e.SingboxVersion)
 	updates := map[string]any{
 		"online":            true,
 		"last_seen":         &now,
@@ -430,32 +458,35 @@ func (h *Hub) onHeartbeat(ac *agentConn, e protocol.HeartbeatEvt) {
 	}
 	serverID := ac.serverID
 	now := time.Now()
-	updates := map[string]any{
-		"online":         true,
-		"last_seen":      &now,
-		"load1":          e.Load1,
-		"mem_used":       e.MemUsed,
-		"mem_total":      e.MemTotal,
-		"uptime":         e.Uptime,
-		"singbox_active": e.SingboxActive,
-	}
+	prevVersion, hadVersion := h.telemetry.setHeartbeat(serverID, now, e)
+
 	capabilityChanged := false
 	if e.SingboxVersion != "" {
-		updates["singbox_version"] = e.SingboxVersion
-		updates["singbox_installed"] = true
-		var previous model.Server
-		if h.db.Select("singbox_version").First(&previous, serverID).Error == nil &&
-			previous.SingboxVersion != e.SingboxVersion &&
-			statsAPISupported(previous.SingboxVersion) != statsAPISupported(e.SingboxVersion) {
-			capabilityChanged = true
+		if !hadVersion {
+			var previous model.Server
+			if h.db.Select("singbox_version").First(&previous, serverID).Error == nil {
+				prevVersion = previous.SingboxVersion
+				hadVersion = true
+			}
+		}
+		if !hadVersion || prevVersion != e.SingboxVersion {
+			if hadVersion && statsAPISupported(prevVersion) != statsAPISupported(e.SingboxVersion) {
+				capabilityChanged = true
+			}
+			h.db.Model(&model.Server{}).Where("id = ?", serverID).Updates(map[string]any{
+				"singbox_version":   e.SingboxVersion,
+				"singbox_installed": true,
+			})
 		}
 	}
-	h.db.Model(&model.Server{}).Where("id = ?", serverID).Updates(updates)
 	if capabilityChanged && h.AfterStatsCapabilityChange != nil {
 		h.AfterStatsCapabilityChange(serverID)
 	}
-	if err := h.traffic.record(serverID, e.Traffic); err != nil {
-		log.Printf("traffic: record server %d: %v", serverID, err)
+	h.telemetry.setTraffic(serverID, e.Traffic, now)
+	if e.Traffic != nil && e.Traffic.AccountingVersion < 2 {
+		if err := h.traffic.record(serverID, e.Traffic); err != nil {
+			log.Printf("traffic: record server %d: %v", serverID, err)
+		}
 	}
 	if e.Traffic == nil {
 		h.live.publishTraffic(serverID, nil)

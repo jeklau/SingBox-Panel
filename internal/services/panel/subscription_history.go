@@ -71,6 +71,7 @@ func (a *App) listUserSubscriptionFetches(c *gin.Context) {
 	if !ok {
 		return
 	}
+	a.flushSubFetches()
 	db := a.rdb().WithContext(c.Request.Context())
 	var user model.User
 	if err := db.Select("id").First(&user, userID).Error; err != nil {

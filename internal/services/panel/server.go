@@ -31,6 +31,7 @@ type App struct {
 	startedAt           time.Time
 	login               *loginGuard
 	customSubscriptions *customNodeSubscriptionManager
+	subFetches          *subFetchWriter
 	wsLimiter           *wsHandshakeLimiter
 	wsLimiterMu         sync.Mutex
 	version             string
@@ -122,6 +123,7 @@ func NewApp(cfg config.PanelConfig, db *gorm.DB) *App {
 		startedAt:           time.Now(),
 		login:               newLoginGuard(),
 		customSubscriptions: newCustomNodeSubscriptionManager(db),
+		subFetches:          newSubFetchWriter(db),
 		wsLimiter:           newWSHandshakeLimiter(),
 		oneDrivePending:     make(map[string]oneDriveDeviceSession),
 		agentInstallCodes:   make(map[string]agentInstallCode),
@@ -407,6 +409,9 @@ func (a *App) Run(ctx context.Context) error {
 	if a.hub != nil && a.hub.traffic != nil {
 		go a.hub.traffic.run(ctx)
 	}
+	if a.subFetches != nil {
+		go a.subFetches.run(ctx)
+	}
 
 	rec := NewReconciler(a.db, func(serverIDs []uint) { a.refreshUserProxyAccess(serverIDs) })
 	go rec.Run(ctx)
@@ -423,13 +428,21 @@ func (a *App) Run(ctx context.Context) error {
 
 	log.Printf("panel listening on %s (base URL %s)", a.cfg.Listen, a.cfg.BaseURL)
 	err := srv.ListenAndServe()
-	// Persist buffered traffic history before the process exits.
+	// Persist buffered traffic and subscription fetch history before exiting.
 	a.flushTraffic()
+	a.flushSubFetches()
 	a.closeReadDB()
 	if err != nil && err != http.ErrServerClosed {
 		return err
 	}
 	return nil
+}
+
+// flushSubFetches flushes any buffered subscription download audit rows.
+func (a *App) flushSubFetches() {
+	if a.subFetches != nil {
+		a.subFetches.flush()
+	}
 }
 
 // flushTraffic writes buffered traffic history so reads include it.

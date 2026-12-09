@@ -343,8 +343,9 @@ func (a *App) getUser(c *gin.Context) {
 	if !ok {
 		return
 	}
+	a.flushSubFetches()
 	var user model.User
-	if err := a.db.First(&user, id).Error; err != nil {
+	if err := a.rdb().First(&user, id).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			c.JSON(http.StatusNotFound, gin.H{"error": "user not found"})
 		} else {
@@ -356,7 +357,7 @@ func (a *App) getUser(c *gin.Context) {
 		model.User
 		SubFetches24h int64 `json:"sub_fetches_24h"`
 	}{User: user}
-	if err := a.db.Model(&model.SubscriptionFetch{}).
+	if err := a.rdb().Model(&model.SubscriptionFetch{}).
 		Where("user_id = ? AND created_at >= ?", id, time.Now().Add(-24*time.Hour)).
 		Count(&detail.SubFetches24h).Error; err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "暂时无法读取订阅记录，请稍后重试"})
@@ -550,6 +551,7 @@ func (a *App) validateUserNodeIDs(u *model.User) error {
 }
 
 func (a *App) listUsers(c *gin.Context) {
+	a.flushSubFetches()
 	rdb := a.rdb()
 	var users []model.User
 	if err := rdb.Order("id").Find(&users).Error; err != nil {

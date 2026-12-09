@@ -227,29 +227,34 @@ pub async fn run(cfg: Config, shutdown: tokio::sync::watch::Receiver<bool>) {
         let traffic_hb = Arc::clone(&traffic);
         cbs.heartbeat = Some(Arc::new(move || {
             let traffic_hb = Arc::clone(&traffic_hb);
-            tokio::task::block_in_place(|| {
-                tokio::runtime::Handle::current().block_on(async move {
-                    let si = tokio::time::timeout(Duration::from_secs(10), collect_sys_info())
+            Box::pin(async move {
+                let si = tokio::time::timeout(Duration::from_secs(10), collect_sys_info())
+                    .await
+                    .unwrap_or_default();
+                let (_, ver) =
+                    tokio::time::timeout(Duration::from_secs(10), detect_version())
                         .await
-                        .unwrap_or_default();
-                    let (_, ver) =
-                        tokio::time::timeout(Duration::from_secs(10), detect_version())
-                            .await
-                            .unwrap_or((false, String::new()));
-                    let active = tokio::time::timeout(Duration::from_secs(10), service_active())
+                        .unwrap_or((false, String::new()));
+                // When the sing-box 1.14+ loopback stats stream is actively
+                // connected, sing-box is provably running — skip spawning
+                // `systemctl is-active` on every heartbeat.
+                let active = if traffic_hb.is_stats_stream_available() {
+                    true
+                } else {
+                    tokio::time::timeout(Duration::from_secs(10), service_active())
                         .await
-                        .unwrap_or(false);
-                    HeartbeatEvt {
-                        ts: chrono::Utc::now().timestamp(),
-                        load1: si.load1,
-                        mem_used: si.mem_used,
-                        mem_total: si.mem_total,
-                        uptime: si.uptime,
-                        singbox_active: active,
-                        singbox_version: ver,
-                        traffic: traffic_hb.summary_snapshot(),
-                    }
-                })
+                        .unwrap_or(false)
+                };
+                HeartbeatEvt {
+                    ts: chrono::Utc::now().timestamp(),
+                    load1: si.load1,
+                    mem_used: si.mem_used,
+                    mem_total: si.mem_total,
+                    uptime: si.uptime,
+                    singbox_active: active,
+                    singbox_version: ver,
+                    traffic: traffic_hb.summary_snapshot(),
+                }
             })
         }));
 

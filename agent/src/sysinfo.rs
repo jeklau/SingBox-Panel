@@ -1,7 +1,9 @@
 //! Host metrics reported to the panel (Linux /proc; degrades gracefully).
 
+use std::ffi::CStr;
 use std::net::SocketAddr;
 use std::str::FromStr;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -11,6 +13,37 @@ const PUBLIC_IPV4_ENDPOINTS: &[&str] = &[
     "https://api4.ipify.org",
     "https://ipv4.icanhazip.com",
 ];
+
+struct StaticHostInfo {
+    hostname: String,
+    os: String,
+    arch: String,
+    kernel: String,
+}
+
+fn kernel_release() -> String {
+    let mut uts: libc::utsname = unsafe { std::mem::zeroed() };
+    if unsafe { libc::uname(&mut uts) } != 0 {
+        return String::new();
+    }
+    unsafe { CStr::from_ptr(uts.release.as_ptr()) }
+        .to_string_lossy()
+        .trim()
+        .to_string()
+}
+
+fn static_host_info() -> &'static StaticHostInfo {
+    static INFO: OnceLock<StaticHostInfo> = OnceLock::new();
+    INFO.get_or_init(|| StaticHostInfo {
+        hostname: hostname::get()
+            .ok()
+            .and_then(|h| h.into_string().ok())
+            .unwrap_or_default(),
+        os: os_pretty_name(),
+        arch: go_arch(),
+        kernel: kernel_release(),
+    })
+}
 
 /// Snapshot of host metrics reported to the panel.
 #[derive(Debug, Clone, Default)]
@@ -26,25 +59,21 @@ pub struct SysInfo {
 }
 
 /// Gathers host metrics. Arch is Go-style (`amd64` / `arm64`) for panel downloads.
+/// Static host attributes (hostname, OS, arch, kernel via `uname(2)`) are cached
+/// once per process; only dynamic `/proc` counters are read per call.
 pub async fn collect_sys_info() -> SysInfo {
-    let mut si = SysInfo {
-        arch: go_arch(),
-        ..Default::default()
-    };
-    si.hostname = hostname::get()
-        .ok()
-        .and_then(|h| h.into_string().ok())
-        .unwrap_or_default();
-    si.os = os_pretty_name();
-    if let Ok(out) = crate::exec::run_checked("uname", &["-r"]).await {
-        si.kernel = out;
-    }
-    si.load1 = load_avg1();
+    let base = static_host_info();
     let (used, total) = mem_info();
-    si.mem_used = used;
-    si.mem_total = total;
-    si.uptime = uptime_seconds();
-    si
+    SysInfo {
+        hostname: base.hostname.clone(),
+        os: base.os.clone(),
+        arch: base.arch.clone(),
+        kernel: base.kernel.clone(),
+        load1: load_avg1(),
+        mem_used: used,
+        mem_total: total,
+        uptime: uptime_seconds(),
+    }
 }
 
 /// Asks IPv4-only endpoints for the host's public address over tcp4.

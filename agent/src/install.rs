@@ -186,30 +186,83 @@ dnf install -y {}"#,
     }
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct BinaryFingerprint {
+    path: PathBuf,
+    dev: u64,
+    ino: u64,
+    mtime_sec: i64,
+    mtime_nsec: i64,
+    size: u64,
+}
+
+fn binary_fingerprint(path: &Path) -> Option<BinaryFingerprint> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    Some(BinaryFingerprint {
+        path: path.to_path_buf(),
+        dev: meta.dev(),
+        ino: meta.ino(),
+        mtime_sec: meta.mtime(),
+        mtime_nsec: meta.mtime_nsec(),
+        size: meta.size(),
+    })
+}
+
+fn version_cache() -> &'static std::sync::Mutex<Option<(BinaryFingerprint, String)>> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<Option<(BinaryFingerprint, String)>>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(None))
+}
+
 /// Reports whether the sing-box binary is present and its version string.
+/// Results are cached by binary `(dev, ino, mtime, size)` so periodic heartbeats
+/// avoid spawning `sing-box version` when the binary has not changed.
 pub async fn detect_version() -> (bool, String) {
     let bin = singbox_binary();
-    if !bin.is_file() {
+    let Some(fp) = binary_fingerprint(&bin) else {
+        if let Ok(mut guard) = version_cache().lock() {
+            *guard = None;
+        }
         return (false, String::new());
+    };
+    if let Ok(guard) = version_cache().lock() {
+        if let Some((cached_fp, cached_ver)) = guard.as_ref() {
+            if *cached_fp == fp {
+                return (true, cached_ver.clone());
+            }
+        }
     }
     let bin_str = bin.to_string_lossy();
+    let mut detected = String::new();
     if let Ok(out) = run(bin_str.as_ref(), &["version", "-n"]).await {
         if out.success() && !out.output.is_empty() {
-            return (true, first_line(&out.output));
+            detected = first_line(&out.output);
         }
     }
     // Fallback for builds without `-n`: parse `sing-box version <X> ...`.
-    if let Ok(out) = run(bin_str.as_ref(), &["version"]).await {
-        if out.success() {
-            let line = first_line(&out.output);
-            let fields: Vec<&str> = line.split_whitespace().collect();
-            if fields.len() >= 3 && fields[0] == "sing-box" && fields[1] == "version" {
-                return (true, fields[2].to_string());
+    if detected.is_empty() {
+        if let Ok(out) = run(bin_str.as_ref(), &["version"]).await {
+            if out.success() {
+                let line = first_line(&out.output);
+                let fields: Vec<&str> = line.split_whitespace().collect();
+                if fields.len() >= 3 && fields[0] == "sing-box" && fields[1] == "version" {
+                    detected = fields[2].to_string();
+                } else {
+                    detected = line;
+                }
             }
-            return (true, line);
         }
     }
-    (true, String::new())
+    if !detected.is_empty() {
+        if let Ok(mut guard) = version_cache().lock() {
+            *guard = Some((fp, detected.clone()));
+        }
+    }
+    (true, detected)
 }
 
 /// Returns the resolved binary path, or an error if absent.

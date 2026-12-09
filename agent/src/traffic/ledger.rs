@@ -287,12 +287,13 @@ impl TrafficSamplerInner {
             return;
         };
         if !self.tombstones.contains_key(id) {
-            self.tombstone_order.push(id.to_string());
+            self.tombstone_order.push_back(id.to_string());
         }
         self.tombstones.insert(id.to_string(), entry);
         while self.tombstone_order.len() > MAX_TRAFFIC_TOMBSTONES {
-            let old = self.tombstone_order.remove(0);
-            self.tombstones.remove(&old);
+            if let Some(old) = self.tombstone_order.pop_front() {
+                self.tombstones.remove(&old);
+            }
         }
     }
 

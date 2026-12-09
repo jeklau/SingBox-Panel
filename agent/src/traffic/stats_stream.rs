@@ -208,8 +208,9 @@ impl StatsStream {
         session.guard_inbounds = parse_reality_guard_inbounds(&raw);
 
         let mut stream = res.bytes_stream();
+        use bytes::{Buf, BytesMut};
         use futures_util::StreamExt;
-        let mut buf: Vec<u8> = Vec::new();
+        let mut buf = BytesMut::with_capacity(8192);
         let result = async {
             loop {
                 if *shutdown.borrow() {
@@ -233,9 +234,9 @@ impl StatsStream {
                     if buf.len() < total {
                         break;
                     }
-                    let payload = buf[5..total].to_vec();
+                    buf.advance(5);
+                    let payload = buf.split_to(length as usize);
                     let trailer = flags & 0x80 != 0;
-                    buf.drain(..total);
                     if trailer {
                         trailer_status(&payload)?;
                         return Ok(());

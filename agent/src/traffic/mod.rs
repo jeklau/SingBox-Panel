@@ -56,7 +56,7 @@ pub(crate) struct TrafficSamplerInner {
 
     pub(crate) ledger: HashMap<String, LedgerEntry>,
     pub(crate) tombstones: HashMap<String, LedgerEntry>,
-    pub(crate) tombstone_order: Vec<String>,
+    pub(crate) tombstone_order: std::collections::VecDeque<String>,
     pub(crate) started_at: DateTime<Utc>,
     pub(crate) have_connections: bool,
     pub(crate) port_window: HashMap<String, [u64; 2]>,
@@ -248,6 +248,13 @@ impl TrafficSampler {
         s.snapshot()
     }
 
+    pub fn is_stats_stream_available(&self) -> bool {
+        self.inner
+            .lock()
+            .map(|s| s.stats_stream_available)
+            .unwrap_or(false)
+    }
+
     pub(crate) fn set_stats_stream_available(&self, available: bool) {
         let mut s = self.inner.lock().expect("traffic lock");
         s.stats_stream_available = available;
@@ -264,6 +271,17 @@ impl TrafficSampler {
     }
 
     async fn poll(&self) {
+        // When the sing-box 1.14+ gRPC-Web stats stream is connected, it
+        // delivers every connection lifecycle event directly. Skip the 1Hz
+        // Clash /connections HTTP GET + full JSON parse and only advance rate
+        // windows and host socket counts.
+        {
+            let mut s = self.inner.lock().expect("traffic lock");
+            if s.stats_stream_available {
+                s.tick_from_stats_stream(Utc::now());
+                return;
+            }
+        }
         let cfg = {
             let mut s = self.inner.lock().expect("traffic lock");
             match s.discover_local_traffic_config() {
@@ -358,7 +376,7 @@ impl TrafficSamplerInner {
             have_sample: false,
             ledger: HashMap::new(),
             tombstones: HashMap::new(),
-            tombstone_order: Vec::new(),
+            tombstone_order: std::collections::VecDeque::new(),
             started_at: Utc::now(),
             have_connections: false,
             port_window: HashMap::new(),
@@ -582,6 +600,84 @@ impl TrafficSamplerInner {
             b.tcp_connections = tcp;
             b.udp_connections = udp;
         }
+    }
+
+    /// Advances rate windows and host socket counts using data already ingested
+    /// from the sing-box 1.14+ gRPC-Web stats stream, avoiding redundant Clash
+    /// `/connections` HTTP GET + JSON decoding.
+    pub(crate) fn tick_from_stats_stream(&mut self, now: DateTime<Utc>) {
+        if !self.have_sample {
+            self.started_at = now;
+        }
+        if !self.node_have_sample {
+            self.node_started_at = now;
+        }
+        let mut sample_seconds = 1.0f64;
+        if self.have_sample && now > self.last_sample {
+            sample_seconds = (now - self.last_sample).num_milliseconds() as f64 / 1000.0;
+        }
+        if sample_seconds <= 0.0 {
+            sample_seconds = 1.0;
+        }
+        let upload_rate = (self.node_window[0] as f64 / sample_seconds) as u64;
+        let download_rate = (self.node_window[1] as f64 / sample_seconds) as u64;
+        self.node_window = [0, 0];
+        {
+            let b = self.bucket(now);
+            b.upload_rate = b.upload_rate.max(upload_rate);
+            b.download_rate = b.download_rate.max(download_rate);
+        }
+        let port_window: Vec<(String, [u64; 2])> = self.port_window.drain().collect();
+        for (inbound, sample) in port_window {
+            let delta = self.pending_ports.entry(inbound.clone()).or_insert_with(|| {
+                PortTrafficSnapshot {
+                    inbound: inbound.clone(),
+                    upload: 0,
+                    download: 0,
+                    upload_rate: 0,
+                    download_rate: 0,
+                }
+            });
+            let up_rate = (sample[0] as f64 / sample_seconds) as u64;
+            let down_rate = (sample[1] as f64 / sample_seconds) as u64;
+            if up_rate > delta.upload_rate {
+                delta.upload_rate = up_rate;
+            }
+            if down_rate > delta.download_rate {
+                delta.download_rate = down_rate;
+            }
+            let b = self.bucket(now);
+            let port = b.ports.entry(inbound.clone()).or_insert_with(|| {
+                PortTrafficSnapshot {
+                    inbound: inbound.clone(),
+                    upload: 0,
+                    download: 0,
+                    upload_rate: 0,
+                    download_rate: 0,
+                }
+            });
+            port.inbound = inbound;
+            port.upload_rate = port.upload_rate.max(up_rate);
+            port.download_rate = port.download_rate.max(down_rate);
+        }
+        self.last_sample = now;
+        self.have_sample = true;
+        self.node_have_sample = true;
+        self.available = true;
+        self.upload_rate = upload_rate;
+        self.download_rate = download_rate;
+        if upload_rate > self.peak_upload {
+            self.peak_upload = upload_rate;
+        }
+        if download_rate > self.peak_download {
+            self.peak_download = download_rate;
+        }
+        let (tcp, udp) = host_connection_counts();
+        self.tcp_connections = tcp;
+        self.udp_connections = udp;
+        let b = self.bucket(now);
+        b.tcp_connections = tcp;
+        b.udp_connections = udp;
     }
 
     fn snapshot(&mut self) -> Option<TrafficSnapshot> {

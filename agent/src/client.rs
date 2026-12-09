@@ -30,7 +30,7 @@ const MIN_RECONNECT_BACKOFF: Duration = Duration::from_secs(1);
 const MAX_RECONNECT_BACKOFF: Duration = Duration::from_secs(30);
 const MAX_AGENT_MESSAGE_SIZE: usize = 16 << 20;
 const SEND_QUEUE_CAP: usize = 256;
-const DEFAULT_HEARTBEAT: Duration = Duration::from_secs(10);
+const DEFAULT_HEARTBEAT: Duration = Duration::from_secs(30);
 
 type WsStream = WebSocketStream<MaybeTlsStream<TcpStream>>;
 type WsSink = SplitSink<WsStream, Message>;
@@ -54,7 +54,14 @@ impl SessionEnvelope {
 #[derive(Default)]
 pub struct ClientCallbacks {
     pub register: Option<Arc<dyn Fn() -> protocol::RegisterEvt + Send + Sync>>,
-    pub heartbeat: Option<Arc<dyn Fn() -> protocol::HeartbeatEvt + Send + Sync>>,
+    pub heartbeat: Option<
+        Arc<
+            dyn Fn() -> std::pin::Pin<
+                    Box<dyn std::future::Future<Output = protocol::HeartbeatEvt> + Send>,
+                > + Send
+                + Sync,
+        >,
+    >,
     pub on_command: Option<
         Arc<
             dyn Fn(u64, Envelope) -> std::pin::Pin<
@@ -391,11 +398,12 @@ async fn periodic_heartbeat(
         tokio::select! {
             _ = wait_cancelled(shutdown.clone()) => return,
             _ = tick.tick() => {
-                let evt = callbacks
+                let hb_cb = callbacks
                     .read()
                     .ok()
-                    .and_then(|cbs| cbs.heartbeat.as_ref().map(|h| h()));
-                if let Some(payload) = evt {
+                    .and_then(|cbs| cbs.heartbeat.clone());
+                if let Some(hb_cb) = hb_cb {
+                    let payload = hb_cb().await;
                     if let Ok(env) = Envelope::with_payload(MessageType::Heartbeat, "", &payload) {
                         let _ = send_tx.try_send(SessionEnvelope {
                             session,

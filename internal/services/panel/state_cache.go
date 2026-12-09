@@ -23,10 +23,9 @@ import (
 )
 
 const (
-	skipCacheInvalidationKey = "panel:skip_cache_invalidation"
-	subCacheMaxBytes         = 32 << 20 // 32 MiB cap
-	subCacheMaxEntries       = 4096
-	userCacheMaxEntries      = 16384
+	subCacheMaxBytes    = 32 << 20 // 32 MiB cap
+	subCacheMaxEntries  = 4096
+	userCacheMaxEntries = 16384
 )
 
 const (
@@ -159,14 +158,30 @@ func (t *cacheInvalidatingTx) Rollback() error {
 	return t.committer.Rollback()
 }
 
-// withoutCacheInvalidation returns a GORM session whose writes will not bust
-// control-plane or subscription caches (used for high-frequency telemetry and
-// fetch-counter updates that do not affect routing, auth, or subscriptions).
+type skipCacheInvalidationCtxKey struct{}
+
+// withoutCacheInvalidation returns a reusable GORM session (clone=1) whose
+// context suppresses cache invalidation callbacks for high-frequency telemetry
+// and counter updates that do not affect routing, auth, or subscriptions.
+// Using WithContext avoids GORM's single-use clone=0 pitfall of db.Set and
+// propagates cleanly across transactions and multi-statement helpers.
 func withoutCacheInvalidation(db *gorm.DB) *gorm.DB {
 	if db == nil {
 		return nil
 	}
-	return db.Set(skipCacheInvalidationKey, true)
+	ctx := context.Background()
+	if db.Statement != nil && db.Statement.Context != nil {
+		ctx = db.Statement.Context
+	}
+	return db.WithContext(context.WithValue(ctx, skipCacheInvalidationCtxKey{}, true))
+}
+
+func hasSkipCacheInvalidation(db *gorm.DB) bool {
+	if db == nil || db.Statement == nil || db.Statement.Context == nil {
+		return false
+	}
+	skip, _ := db.Statement.Context.Value(skipCacheInvalidationCtxKey{}).(bool)
+	return skip
 }
 
 type parsedInbound struct {
@@ -363,10 +378,8 @@ func (st *panelState) registerCallbacks(db *gorm.DB) {
 		if tx == nil || tx.Error != nil || tx.Statement == nil {
 			return
 		}
-		if skip, ok := tx.Get(skipCacheInvalidationKey); ok {
-			if b, _ := skip.(bool); b {
-				return
-			}
+		if hasSkipCacheInvalidation(tx) {
+			return
 		}
 		table := tx.Statement.Table
 		if table == "" && tx.Statement.Schema != nil {

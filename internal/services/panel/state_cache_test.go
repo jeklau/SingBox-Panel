@@ -335,3 +335,76 @@ func TestPostCommitInvalidationWithSeparateWALReadPool(t *testing.T) {
 		t.Fatalf("final snapshot server = %+v, want name %q", gotSrv, wantName)
 	}
 }
+
+func TestWithoutCacheInvalidationReusableAcrossMultiInboundAndBatchTx(t *testing.T) {
+	app, _, db := newStateCacheTestApp(t)
+	srv := model.Server{
+		Name:              "multi-ib",
+		Address:           "1.2.3.4",
+		AgentToken:        "tok-multi-ib",
+		ConfigInitialized: true,
+		SingboxInstalled:  true,
+		SingboxVersion:    "1.14.0",
+	}
+	if err := db.Create(&srv).Error; err != nil {
+		t.Fatal(err)
+	}
+	stJSON, _ := json.Marshal(singbox.InboundSettings{MultiUser: true})
+	var ibIDs []uint
+	for i := 0; i < 4; i++ {
+		ib := model.Inbound{
+			ServerID:   srv.ID,
+			Tag:        "vless-" + strings.Repeat("a", i+1),
+			Type:       model.InboundVLESS,
+			ListenPort: 443 + i,
+			Enabled:    true,
+			Settings:   model.JSONText(stJSON),
+		}
+		if err := db.Create(&ib).Error; err != nil {
+			t.Fatal(err)
+		}
+		ibIDs = append(ibIDs, ib.ID)
+	}
+	user := model.User{
+		Email:             "multi@example.com",
+		Role:              model.RoleUser,
+		Enabled:           true,
+		SubToken:          "sub-multi-1",
+		ProxyToken:        "proxy-multi-1",
+		ServerIDs:         []uint{srv.ID},
+		InboundIDs:        ibIDs,
+		TrafficQuotaBytes: 10_000_000,
+		TrafficResetDay:   1,
+	}
+	if err := db.Create(&user).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	// BuildServerConfig must register identities across all 4 multi-user inbounds
+	// cleanly and succeed on repeated builds without GORM statement pollution.
+	if _, err := app.orch.BuildServerConfig(&srv); err != nil {
+		t.Fatalf("first BuildServerConfig failed: %v", err)
+	}
+	if _, err := app.orch.BuildServerConfig(&srv); err != nil {
+		t.Fatalf("second BuildServerConfig failed: %v", err)
+	}
+
+	// Group-committing per-user traffic via withoutCacheInvalidation(db) must
+	// persist user hourly rows and server counters cleanly without panicking.
+	now := time.Now().UTC().Truncate(time.Hour)
+	err := withoutCacheInvalidation(db).Transaction(func(tx *gorm.DB) error {
+		if err := writeUserTrafficBucketsInTx(withoutCacheInvalidation(tx), map[userBucketKey]userBucketValue{
+			{ServerID: srv.ID, InboundID: ibIDs[0], UserID: user.ID, Bucket: now}: {Upload: 512, Download: 1024},
+		}); err != nil {
+			return err
+		}
+		return withoutCacheInvalidation(tx).Model(&model.Server{}).Where("id = ?", srv.ID).Updates(map[string]any{
+			"traffic_upload":   gorm.Expr("traffic_upload + ?", 512),
+			"traffic_download": gorm.Expr("traffic_download + ?", 1024),
+		}).Error
+	})
+	if err != nil {
+		t.Fatalf("batch traffic transaction with withoutCacheInvalidation failed: %v", err)
+	}
+}
+

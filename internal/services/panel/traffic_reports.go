@@ -221,10 +221,8 @@ func recordTimestampedTrafficWithUsers(db *gorm.DB, serverID uint, snapshot *pro
 			return err
 		}
 		userTx := tx
-		if skip, ok := db.Get(skipCacheInvalidationKey); ok {
-			if b, _ := skip.(bool); b {
-				userTx = withoutCacheInvalidation(tx)
-			}
+		if hasSkipCacheInvalidation(db) {
+			userTx = withoutCacheInvalidation(tx)
 		}
 		if err := writeUserTrafficBucketsInTx(userTx, resolved); err != nil {
 			return err
@@ -412,10 +410,8 @@ func commitTimestampedBatch(db *gorm.DB, items []v2TrafficPending) ([]v2TrafficP
 			return err
 		}
 		userTx := tx
-		if skip, ok := db.Get(skipCacheInvalidationKey); ok {
-			if b, _ := skip.(bool); b {
-				userTx = withoutCacheInvalidation(tx)
-			}
+		if hasSkipCacheInvalidation(db) {
+			userTx = withoutCacheInvalidation(tx)
 		}
 		if err := writeUserTrafficBucketsInTx(userTx, resolved); err != nil {
 			return err

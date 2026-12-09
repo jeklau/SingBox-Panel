@@ -127,7 +127,7 @@ func persistSubscriptionFetchBatch(db *gorm.DB, batch []model.SubscriptionFetch)
 		}
 		for _, uid := range userIDs {
 			r := rollups[uid]
-			if err := tx.Model(&model.User{}).Where("id = ?", uid).UpdateColumns(map[string]any{
+			if err := withoutCacheInvalidation(tx).Model(&model.User{}).Where("id = ?", uid).UpdateColumns(map[string]any{
 				"last_sub_at":     r.latest.CreatedAt,
 				"last_sub_ip":     r.latest.IP,
 				"last_sub_client": r.latest.Client,

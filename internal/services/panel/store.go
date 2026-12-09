@@ -288,7 +288,7 @@ func checkPassword(hash, plain string) bool {
 // touchServerSeen updates a server's online/last-seen bookkeeping.
 func touchServerSeen(db *gorm.DB, serverID uint, online bool) {
 	now := time.Now()
-	db.Model(&model.Server{}).Where("id = ?", serverID).Updates(map[string]any{
+	withoutCacheInvalidation(db).Model(&model.Server{}).Where("id = ?", serverID).Updates(map[string]any{
 		"online":    online,
 		"last_seen": &now,
 	})

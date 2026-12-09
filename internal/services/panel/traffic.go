@@ -216,7 +216,11 @@ func (w *trafficWriter) recordV2(serverID uint, snapshot *protocol.TrafficSnapsh
 	delete(w.dropped, serverID)
 	if !w.running.Load() {
 		w.mu.Unlock()
-		resolved, err := recordTimestampedTrafficWithUsers(w.db, serverID, snapshot, now)
+		commitDB := w.db
+		if w.onUsersCommitted != nil {
+			commitDB = withoutCacheInvalidation(w.db)
+		}
+		resolved, err := recordTimestampedTrafficWithUsers(commitDB, serverID, snapshot, now)
 		if err != nil {
 			return err
 		}
@@ -261,12 +265,16 @@ func (w *trafficWriter) flushV2Locked() error {
 	w.pendingV2 = nil
 	w.mu.Unlock()
 
-	committed, resolvedUsers, err := commitTimestampedBatch(w.db, batch)
+	commitDB := w.db
+	if w.onUsersCommitted != nil {
+		commitDB = withoutCacheInvalidation(w.db)
+	}
+	committed, resolvedUsers, err := commitTimestampedBatch(commitDB, batch)
 	if err != nil {
 		log.Printf("traffic: group-commit batch (%d reports) fell back to per-report commit: %v", len(batch), err)
 		var firstErr error
 		for _, item := range batch {
-			resolved, itemErr := recordTimestampedTrafficWithUsers(w.db, item.serverID, item.snapshot, item.receivedAt)
+			resolved, itemErr := recordTimestampedTrafficWithUsers(commitDB, item.serverID, item.snapshot, item.receivedAt)
 			if itemErr != nil {
 				if firstErr == nil {
 					firstErr = itemErr
@@ -305,7 +313,11 @@ func (w *trafficWriter) flush() error {
 	pendingUsers := w.pendingUsers
 	w.pendingUsers = map[userBucketKey]userBucketValue{}
 	w.mu.Unlock()
-	if err := writeUserTrafficBuckets(w.db, pendingUsers); err != nil {
+	userDB := w.db
+	if w.onUsersCommitted != nil {
+		userDB = withoutCacheInvalidation(w.db)
+	}
+	if err := writeUserTrafficBuckets(userDB, pendingUsers); err != nil {
 		w.restoreUsers(pendingUsers)
 		// Node and port history below is independent; still write it.
 		log.Printf("traffic: flush per-user history: %v", err)
@@ -381,7 +393,7 @@ func trafficSampleTime(sampledAt int64, now time.Time) time.Time {
 // user name) for multi-user inbounds.
 func applyServerTraffic(db *gorm.DB, serverID uint, snapshot *protocol.TrafficSnapshot, now time.Time) ([]trafficBucketDelta, []userTrafficDelta, error) {
 	if snapshot == nil {
-		return nil, nil, db.Model(&model.Server{}).Where("id = ?", serverID).Updates(map[string]any{
+		return nil, nil, withoutCacheInvalidation(db).Model(&model.Server{}).Where("id = ?", serverID).Updates(map[string]any{
 			"traffic_available":       false,
 			"traffic_upload_rate":     0,
 			"traffic_download_rate":   0,
@@ -427,7 +439,7 @@ func applyServerTraffic(db *gorm.DB, serverID uint, snapshot *protocol.TrafficSn
 			"traffic_remote_upload":   snapshot.UploadTotal,
 			"traffic_remote_download": snapshot.DownloadTotal,
 		}
-		if err := tx.Model(&model.Server{}).Where("id = ?", serverID).Updates(updates).Error; err != nil {
+		if err := withoutCacheInvalidation(tx).Model(&model.Server{}).Where("id = ?", serverID).Updates(updates).Error; err != nil {
 			return err
 		}
 		deltas = append(deltas, trafficBucketDelta{

@@ -27,6 +27,7 @@ type Claims struct {
 type Auth struct {
 	secret []byte
 	db     *gorm.DB
+	state  *panelState
 }
 
 // minSecretLen is the shortest JWT secret accepted. Anything shorter is
@@ -107,8 +108,12 @@ func (a *Auth) Middleware() gin.HandlerFunc {
 			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "invalid token"})
 			return
 		}
-		var u model.User
-		if a.db == nil || a.db.First(&u, claims.UID).Error != nil || !userActive(&u) ||
+		if a.db == nil {
+			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "session revoked"})
+			return
+		}
+		u, ok, err := a.state.getAuthUser(a.db, claims.UID)
+		if err != nil || !ok || !u.active(time.Now()) ||
 			u.Role != claims.Role || u.TokenVersion != claims.Ver {
 			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "session revoked"})
 			return
@@ -127,9 +132,8 @@ func (a *Auth) sessionActive(ctx context.Context, claims *Claims) bool {
 	if a == nil || a.db == nil || claims == nil || claims.ExpiresAt == nil || !time.Now().Before(claims.ExpiresAt.Time) {
 		return false
 	}
-	var user model.User
-	return a.db.WithContext(ctx).Select("id", "role", "token_version", "enabled", "expire_at").First(&user, claims.UID).Error == nil &&
-		userActive(&user) && user.Role == claims.Role && user.TokenVersion == claims.Ver
+	u, ok, err := a.state.getAuthUser(a.db.WithContext(ctx), claims.UID)
+	return err == nil && ok && u.active(time.Now()) && u.Role == claims.Role && u.TokenVersion == claims.Ver
 }
 
 // AdminOnly rejects non-admin sessions.

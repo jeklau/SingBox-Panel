@@ -23,6 +23,7 @@ type App struct {
 	cfg                 config.PanelConfig
 	db                  *gorm.DB
 	readDB              *gorm.DB
+	state               *panelState
 	hub                 *Hub
 	auth                *Auth
 	orch                *Orchestrator
@@ -110,14 +111,21 @@ func NewApp(cfg config.PanelConfig, db *gorm.DB) *App {
 	if readDB != nil {
 		queryDB = readDB
 	}
+	state := newPanelState(db, readDB)
 	hub := NewHub(db)
+	if hub.traffic != nil {
+		hub.traffic.onUsersCommitted = state.addCommittedUserTraffic
+	}
 	orch := NewOrchestrator(db, hub)
+	auth := NewAuth(cfg.JWTSecret, queryDB)
+	auth.state = state
 	a := &App{
 		cfg:                 cfg,
 		db:                  db,
 		readDB:              readDB,
+		state:               state,
 		hub:                 hub,
-		auth:                NewAuth(cfg.JWTSecret, queryDB),
+		auth:                auth,
 		orch:                orch,
 		host:                &hostStats{},
 		startedAt:           time.Now(),

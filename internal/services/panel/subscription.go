@@ -56,16 +56,17 @@ func (a *App) handleSubscription(c *gin.Context) {
 	c.Header("Cache-Control", "no-store")
 	token := c.Param("token")
 	rdb := a.rdb()
-	var user model.User
-	if err := rdb.Where("sub_token = ?", token).First(&user).Error; err != nil {
+	user, err := a.state.getUserBySubToken(rdb, token)
+	if err != nil {
 		c.String(http.StatusNotFound, "not found")
 		return
 	}
-	defer func() { a.recordSubscriptionFetch(c, &user, subFormat(c), c.Writer.Status()) }()
+	format := subFormat(c)
+	defer func() { a.recordSubscriptionFetch(c, user, format, c.Writer.Status()) }()
 	// A disabled or expired account must stop receiving nodes. Report the expiry
 	// so the client can show why, but hand out nothing.
-	if !userActive(&user) {
-		setSubscriptionUserinfo(c, &user, nil)
+	if !userActive(user) {
+		setSubscriptionUserinfo(c, user, nil)
 		c.String(http.StatusForbidden, "account disabled or expired")
 		return
 	}
@@ -74,40 +75,57 @@ func (a *App) handleSubscription(c *gin.Context) {
 	// A failed ledger read must not turn into an unlimited or empty subscription.
 	var usage *quotaUsage
 	if user.TrafficQuotaBytes > 0 {
-		u, err := userCycleUsage(rdb, &user, time.Now())
+		u, err := a.state.userCycleUsage(rdb, user, time.Now())
 		if err != nil {
 			c.String(http.StatusServiceUnavailable, "subscription temporarily unavailable")
 			return
 		}
 		usage = &u
-		if quotaExceeded(&user, u) {
-			setSubscriptionUserinfo(c, &user, usage)
+		if quotaExceeded(user, u) {
+			setSubscriptionUserinfo(c, user, usage)
 			c.String(http.StatusForbidden, "traffic quota exceeded")
 			return
 		}
 	}
 
-	nodes, err := a.gatherNodesWithError(&user)
-	if err != nil {
-		c.String(http.StatusServiceUnavailable, "subscription temporarily unavailable")
-		return
+	preset := c.Query("preset")
+	var cacheKey subCacheKey
+	var cached subCacheValue
+	var hit bool
+	if a.state != nil {
+		cacheKey = subCacheKey{
+			userID:    user.ID,
+			format:    format,
+			preset:    preset,
+			configGen: a.state.configGen.Load(),
+			userGen:   a.state.userGen.Load(),
+		}
+		cached, hit = a.state.getSubCache(cacheKey)
+	}
+	if !hit {
+		nodes, err := a.gatherNodesWithError(user)
+		if err != nil {
+			c.String(http.StatusServiceUnavailable, "subscription temporarily unavailable")
+			return
+		}
+		ct, raw := a.renderSubscriptionPayload(format, preset, nodes)
+		cached = a.state.putSubCache(cacheKey, ct, raw)
 	}
 
 	// Usage header consumed by many clients to display quota.
-	setSubscriptionUserinfo(c, &user, usage)
-
-	switch subFormat(c) {
-	case "sing-box", "singbox":
-		a.writeSingbox(c, nodes)
-	case "clash", "clash-meta", "clashmeta":
-		a.writeClash(c, nodes)
-	case "shadowrocket":
-		a.writeShadowrocket(c, nodes)
-	case "surge":
-		a.writeSurge(c, nodes)
-	default:
-		a.writeLinks(c, nodes)
+	setSubscriptionUserinfo(c, user, usage)
+	c.Header("ETag", cached.etag)
+	if inm := strings.TrimSpace(c.GetHeader("If-None-Match")); inm != "" && inm == cached.etag {
+		c.Status(http.StatusNotModified)
+		return
 	}
+	if len(cached.gzipped) > 0 && clientAcceptsGzip(c.GetHeader("Accept-Encoding")) {
+		c.Header("Content-Encoding", "gzip")
+		c.Header("Vary", "Accept-Encoding")
+		c.Data(http.StatusOK, cached.contentType, cached.gzipped)
+		return
+	}
+	c.Data(http.StatusOK, cached.contentType, cached.raw)
 }
 
 func subFormat(c *gin.Context) string {
@@ -165,6 +183,13 @@ func (a *App) gatherNodes(user *model.User) []node {
 // empty subscription, which clients could cache as a node deletion.
 func (a *App) gatherNodesWithError(user *model.User) ([]node, error) {
 	rdb := a.rdb()
+	if a.state != nil {
+		snap, err := a.state.getSnapshot(rdb)
+		if err != nil {
+			return nil, err
+		}
+		return a.gatherNodesFromSnapshot(snap, user)
+	}
 	var out []node
 	// A bound, enabled template adds every node it matches to the explicit
 	// grants, so new nodes reach the user without editing their access.
@@ -739,6 +764,10 @@ func (n node) clientNode() singbox.ClientNode {
 // writeLinks emits one share URI per line (Shadowrocket and friends accept
 // plain text; base64 only makes the output unreadable).
 func (a *App) writeLinks(c *gin.Context, nodes []node) {
+	c.Data(http.StatusOK, "text/plain; charset=utf-8", a.renderLinksBytes(nodes))
+}
+
+func (a *App) renderLinksBytes(nodes []node) []byte {
 	var lines []string
 	for _, n := range nodes {
 		link, err := singbox.BuildShareLink(n.clientNode())
@@ -746,10 +775,14 @@ func (a *App) writeLinks(c *gin.Context, nodes []node) {
 			lines = append(lines, link)
 		}
 	}
-	c.Data(http.StatusOK, "text/plain; charset=utf-8", []byte(strings.Join(lines, "\n")+"\n"))
+	return []byte(strings.Join(lines, "\n") + "\n")
 }
 
 func (a *App) writeSingbox(c *gin.Context, nodes []node) {
+	c.Data(http.StatusOK, "application/json; charset=utf-8", a.renderSingboxBytes(nodes))
+}
+
+func (a *App) renderSingboxBytes(nodes []node) []byte {
 	var outbounds []json.RawMessage
 	var tags []string
 	seen := map[string]int{"auto": 1, "proxy": 1, "direct": 1}
@@ -793,22 +826,25 @@ func (a *App) writeSingbox(c *gin.Context, nodes []node) {
 		},
 	}
 	data, _ := json.MarshalIndent(cfg, "", "  ")
-	c.Data(http.StatusOK, "application/json; charset=utf-8", data)
+	return data
 }
 
 func (a *App) writeClash(c *gin.Context, nodes []node) {
+	c.Data(http.StatusOK, "text/yaml; charset=utf-8", a.renderClashBytes(c.Query("preset"), nodes))
+}
+
+func (a *App) renderClashBytes(preset string, nodes []node) []byte {
 	proxies, members := clashProxies(nodes)
 	// preset=builtin opts in to a full config with policy groups and rules; a
 	// subscription without nodes keeps the bare list since empty groups are invalid.
-	if c.Query("preset") == "builtin" && len(members) > 0 {
+	if preset == "builtin" && len(members) > 0 {
 		if data, err := marshalClashPreset(proxies, members); err == nil {
-			c.Data(http.StatusOK, "text/yaml; charset=utf-8", data)
-			return
+			return data
 		}
 	}
 	// Otherwise only the proxies array: rules/groups belong to the user's own config.
 	data, _ := marshalClashProxiesYAML(proxies)
-	c.Data(http.StatusOK, "text/yaml; charset=utf-8", data)
+	return data
 }
 
 // writeShadowrocket emits the YAML proxy list understood by Shadowrocket.
@@ -1469,6 +1505,10 @@ func nodeParams(n node) map[string]string {
 // writeSurge emits just the [Proxy] section; the user pastes/includes it into
 // their own Surge profile.
 func (a *App) writeSurge(c *gin.Context, nodes []node) {
+	c.Data(http.StatusOK, "text/plain; charset=utf-8", a.renderSurgeBytes(nodes))
+}
+
+func (a *App) renderSurgeBytes(nodes []node) []byte {
 	lines, _, skipped := surgeProxies(nodes)
 	var b strings.Builder
 	b.WriteString("[Proxy]\n")
@@ -1478,7 +1518,7 @@ func (a *App) writeSurge(c *gin.Context, nodes []node) {
 	if len(skipped) > 0 {
 		b.WriteString("# Surge 不支持以下节点，已跳过: " + strings.Join(skipped, ", ") + "\n")
 	}
-	c.Data(http.StatusOK, "text/plain; charset=utf-8", []byte(b.String()))
+	return []byte(b.String())
 }
 
 func sanitizeSurgeName(name string) string {

@@ -43,7 +43,7 @@ func (a *App) handleMe(c *gin.Context) {
 	}
 	// A user's own quota usage; omitted when no quota is set.
 	if u.TrafficQuotaBytes > 0 {
-		usage, err := userCycleUsage(rdb, &u, time.Now())
+		usage, err := a.state.userCycleUsage(rdb, &u, time.Now())
 		if err != nil {
 			c.JSON(http.StatusServiceUnavailable, gin.H{"error": "暂时无法读取流量，请稍后重试"})
 			return
@@ -66,13 +66,13 @@ func (a *App) handleUserNodes(c *gin.Context) {
 		c.JSON(http.StatusForbidden, gin.H{"error": "账号已停用或已到期"})
 		return
 	}
-	if u.Role != model.RoleAdmin {
-		over, err := userOverQuota(rdb, &u, time.Now())
+	if u.Role != model.RoleAdmin && u.TrafficQuotaBytes > 0 {
+		usage, err := a.state.userCycleUsage(rdb, &u, time.Now())
 		if err != nil {
 			c.JSON(http.StatusServiceUnavailable, gin.H{"error": "暂时无法读取节点，请稍后重试"})
 			return
 		}
-		if over {
+		if usage.total() >= u.TrafficQuotaBytes {
 			c.JSON(http.StatusForbidden, gin.H{"error": "本周期流量已用尽"})
 			return
 		}

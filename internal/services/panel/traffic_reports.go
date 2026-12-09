@@ -220,11 +220,17 @@ func recordTimestampedTrafficWithUsers(db *gorm.DB, serverID uint, snapshot *pro
 		if err := writeTrafficBucketsInTx(tx, deltas); err != nil {
 			return err
 		}
-		if err := writeUserTrafficBucketsInTx(tx, resolved); err != nil {
+		userTx := tx
+		if skip, ok := db.Get(skipCacheInvalidationKey); ok {
+			if b, _ := skip.(bool); b {
+				userTx = withoutCacheInvalidation(tx)
+			}
+		}
+		if err := writeUserTrafficBucketsInTx(userTx, resolved); err != nil {
 			return err
 		}
 		if upload > 0 || download > 0 {
-			if err := tx.Model(&model.Server{}).Where("id = ?", serverID).Updates(map[string]any{
+			if err := withoutCacheInvalidation(tx).Model(&model.Server{}).Where("id = ?", serverID).Updates(map[string]any{
 				"traffic_upload":   gorm.Expr("traffic_upload + ?", upload),
 				"traffic_download": gorm.Expr("traffic_download + ?", download),
 			}).Error; err != nil {
@@ -405,7 +411,13 @@ func commitTimestampedBatch(db *gorm.DB, items []v2TrafficPending) ([]v2TrafficP
 		if err := writeTrafficBucketsInTx(tx, deltas); err != nil {
 			return err
 		}
-		if err := writeUserTrafficBucketsInTx(tx, resolved); err != nil {
+		userTx := tx
+		if skip, ok := db.Get(skipCacheInvalidationKey); ok {
+			if b, _ := skip.(bool); b {
+				userTx = withoutCacheInvalidation(tx)
+			}
+		}
+		if err := writeUserTrafficBucketsInTx(userTx, resolved); err != nil {
 			return err
 		}
 		for _, sid := range liveServerIDs {
@@ -413,7 +425,7 @@ func commitTimestampedBatch(db *gorm.DB, items []v2TrafficPending) ([]v2TrafficP
 			if up == 0 && down == 0 {
 				continue
 			}
-			if err := tx.Model(&model.Server{}).Where("id = ?", sid).Updates(map[string]any{
+			if err := withoutCacheInvalidation(tx).Model(&model.Server{}).Where("id = ?", sid).Updates(map[string]any{
 				"traffic_upload":   gorm.Expr("traffic_upload + ?", up),
 				"traffic_download": gorm.Expr("traffic_download + ?", down),
 			}).Error; err != nil {

@@ -387,6 +387,41 @@ func routingIdentitiesForInbound(db *gorm.DB, srv *model.Server, inboundID uint)
 	return identities, nil
 }
 
+// routingIdentitiesForInboundsBatch loads dedicated routing identities for all
+// given multi-user inbounds on srv in a single SQL query instead of one per inbound.
+func routingIdentitiesForInboundsBatch(db *gorm.DB, srv *model.Server, inboundIDs []uint) (map[uint][]singbox.ProxyUser, error) {
+	out := make(map[uint][]singbox.ProxyUser, len(inboundIDs))
+	if len(inboundIDs) == 0 {
+		return out, nil
+	}
+	var pairs []struct {
+		SourceID uint `gorm:"column:source_id"`
+		ServerID uint `gorm:"column:server_id"`
+	}
+	if err := db.Model(&model.Outbound{}).
+		Select("DISTINCT source_id, server_id").
+		Where("source_kind = ? AND source_id IN ?", model.OutboundSourceInbound, inboundIDs).
+		Scan(&pairs).Error; err != nil {
+		return nil, err
+	}
+	for _, p := range pairs {
+		if p.ServerID == 0 {
+			continue
+		}
+		identity, err := routingOutboundIdentity(srv, p.SourceID, p.ServerID)
+		if err != nil {
+			return nil, err
+		}
+		out[p.SourceID] = append(out[p.SourceID], identity)
+	}
+	for id := range out {
+		ids := out[id]
+		sort.Slice(ids, func(i, j int) bool { return ids[i].UUID < ids[j].UUID })
+		out[id] = ids
+	}
+	return out, nil
+}
+
 // outboundSourceReference counts outbounds that follow a source node, used to
 // refuse deleting or re-keying a node that is still routed to.
 func outboundSourceReference(db *gorm.DB, kind string, sourceID uint) (int64, error) {

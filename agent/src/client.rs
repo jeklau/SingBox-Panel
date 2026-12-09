@@ -64,6 +64,7 @@ pub struct ClientCallbacks {
         >,
     >,
     pub on_traffic_ack: Option<Arc<dyn Fn(TrafficAck) + Send + Sync>>,
+    pub on_live_metrics: Option<Arc<dyn Fn(protocol::LiveMetricsCmd) + Send + Sync>>,
     pub on_connected: Option<Arc<dyn Fn() + Send + Sync>>,
     pub on_disconnected: Option<Arc<dyn Fn() + Send + Sync>>,
 }
@@ -526,6 +527,16 @@ async fn handle_incoming(
             if let Ok(cbs) = callbacks.read() {
                 if let Some(cb) = cbs.on_traffic_ack.as_ref() {
                     cb(ack);
+                }
+            }
+        }
+        return;
+    }
+    if env.type_ == MessageType::LiveMetrics {
+        if let Ok(cmd) = env.decode::<protocol::LiveMetricsCmd>() {
+            if let Ok(cbs) = callbacks.read() {
+                if let Some(cb) = cbs.on_live_metrics.as_ref() {
+                    cb(cmd);
                 }
             }
         }

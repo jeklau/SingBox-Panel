@@ -30,6 +30,7 @@ const (
 	CmdStreamLogs       MessageType = "stream_logs"
 	CmdUninstallSingbox MessageType = "uninstall_singbox"
 	CmdUninstallAgent   MessageType = "uninstall_agent"
+	CmdLiveMetrics      MessageType = "live_metrics"
 	EvtTrafficAck       MessageType = "traffic_ack"
 
 	// Agent -> Panel events.
@@ -96,6 +97,13 @@ type ApplyConfigCmd struct {
 	Config json.RawMessage `json:"config"` // full sing-box config.json; Agent validates then restarts sing-box
 }
 
+// LiveMetricsCmd toggles high-frequency (3s) live traffic frames on v3 agents.
+// When disabled, agents batch closed UTC-minute accounting buckets every 60s.
+type LiveMetricsCmd struct {
+	Enable     bool `json:"enable"`
+	TTLSeconds int  `json:"ttl_seconds,omitempty"`
+}
+
 // Service actions map 1:1 to `systemctl <action> sing-box`.
 const (
 	SvcStart   = "start"
@@ -155,15 +163,17 @@ type LogsData struct {
 
 // RegisterEvt is sent immediately after the WS handshake authenticates.
 type RegisterEvt struct {
-	AgentVersion     string `json:"agent_version"`
-	Hostname         string `json:"hostname"`
-	OS               string `json:"os"`
-	Arch             string `json:"arch"`
-	Kernel           string `json:"kernel"`
-	PublicIP         string `json:"public_ip,omitempty"`
-	SingboxInstalled bool   `json:"singbox_installed"`
-	SingboxVersion   string `json:"singbox_version,omitempty"`
-	PanelURL         string `json:"panel_url,omitempty"`
+	AgentVersion     string   `json:"agent_version"`
+	Hostname         string   `json:"hostname"`
+	OS               string   `json:"os"`
+	Arch             string   `json:"arch"`
+	Kernel           string   `json:"kernel"`
+	PublicIP         string   `json:"public_ip,omitempty"`
+	SingboxInstalled bool     `json:"singbox_installed"`
+	SingboxVersion   string   `json:"singbox_version,omitempty"`
+	PanelURL         string   `json:"panel_url,omitempty"`
+	ConfigSHA256     string   `json:"config_sha256,omitempty"`
+	Capabilities     []string `json:"capabilities,omitempty"`
 }
 
 // HeartbeatEvt is sent periodically.

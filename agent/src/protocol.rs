@@ -27,6 +27,7 @@ pub mod msg {
     pub const CMD_STREAM_LOGS: &str = "stream_logs";
     pub const CMD_UNINSTALL_SINGBOX: &str = "uninstall_singbox";
     pub const CMD_UNINSTALL_AGENT: &str = "uninstall_agent";
+    pub const CMD_LIVE_METRICS: &str = "live_metrics";
     pub const EVT_TRAFFIC_ACK: &str = "traffic_ack";
 
     pub const EVT_REGISTER: &str = "register";
@@ -62,6 +63,8 @@ pub enum MessageType {
     UninstallSingbox,
     #[serde(rename = "uninstall_agent")]
     UninstallAgent,
+    #[serde(rename = "live_metrics")]
+    LiveMetrics,
     #[serde(rename = "traffic_ack")]
     TrafficAck,
     #[serde(rename = "register")]
@@ -92,6 +95,7 @@ impl MessageType {
             Self::StreamLogs => msg::CMD_STREAM_LOGS,
             Self::UninstallSingbox => msg::CMD_UNINSTALL_SINGBOX,
             Self::UninstallAgent => msg::CMD_UNINSTALL_AGENT,
+            Self::LiveMetrics => msg::CMD_LIVE_METRICS,
             Self::TrafficAck => msg::EVT_TRAFFIC_ACK,
             Self::Register => msg::EVT_REGISTER,
             Self::Heartbeat => msg::EVT_HEARTBEAT,
@@ -235,6 +239,14 @@ pub struct LogsData {
     pub text: String,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct LiveMetricsCmd {
+    #[serde(default)]
+    pub enable: bool,
+    #[serde(default)]
+    pub ttl_seconds: u64,
+}
+
 // ---- Agent -> Panel payloads ----
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -251,6 +263,10 @@ pub struct RegisterEvt {
     pub singbox_version: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub panel_url: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub config_sha256: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub capabilities: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

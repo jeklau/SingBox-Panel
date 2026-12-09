@@ -113,87 +113,119 @@ impl TrafficSamplerInner {
 
     /// Freezes one bounded batch. Only `acknowledge_report` clears it.
     pub(crate) fn build_accounting_snapshot(&mut self) -> TrafficSnapshot {
-        let mut snapshot = self.snapshot().unwrap_or(TrafficSnapshot {
-            unavailable: true,
-            ..Default::default()
-        });
-        if self.report.is_none() && !self.buckets.is_empty() {
-            if self.accounting_session.is_empty() {
-                self.accounting_session = Uuid::new_v4().to_string();
-            }
-            let mut keys: Vec<i64> = self.buckets.keys().copied().collect();
+        self.build_accounting_snapshot_filtered(None)
+            .expect("unfiltered accounting snapshot always returns Some")
+    }
+
+    /// Freezes only closed UTC-minute buckets (`bucket_time < cutoff_minute`),
+    /// returning `None` when idle with no unacknowledged report and no closed
+    /// buckets yet. Used when talking to a v3 panel with no active SSE viewer.
+    pub(crate) fn build_closed_accounting_snapshot(
+        &mut self,
+        now: DateTime<Utc>,
+    ) -> Option<TrafficSnapshot> {
+        let cutoff = truncate_minute(now).timestamp();
+        self.build_accounting_snapshot_filtered(Some(cutoff))
+    }
+
+    fn build_accounting_snapshot_filtered(
+        &mut self,
+        exclusive_cutoff: Option<i64>,
+    ) -> Option<TrafficSnapshot> {
+        if self.report.is_none() {
+            let mut keys: Vec<i64> = self
+                .buckets
+                .keys()
+                .copied()
+                .filter(|k| match exclusive_cutoff {
+                    Some(cutoff) => *k < cutoff,
+                    None => true,
+                })
+                .collect();
             keys.sort_unstable();
             if keys.len() > 128 {
                 keys.truncate(128);
             }
-            self.report_sequence += 1;
-            let mut report = TrafficReport {
-                session: self.accounting_session.clone(),
-                sequence: self.report_sequence,
-                buckets: Vec::new(),
-            };
-            let mut entries = 0usize;
-            let mut empty_keys = Vec::new();
-            for key in keys {
-                let Some(b) = self.buckets.get_mut(&key) else {
-                    continue;
+            if !keys.is_empty() {
+                if self.accounting_session.is_empty() {
+                    self.accounting_session = Uuid::new_v4().to_string();
+                }
+                self.report_sequence += 1;
+                let mut report = TrafficReport {
+                    session: self.accounting_session.clone(),
+                    sequence: self.report_sequence,
+                    buckets: Vec::new(),
                 };
-                let mut out = b.to_time_bucket();
-                let port_tags: Vec<String> = b.ports.keys().cloned().collect();
-                for tag in port_tags {
+                let mut entries = 0usize;
+                let mut empty_keys = Vec::new();
+                for key in keys {
+                    let Some(b) = self.buckets.get_mut(&key) else {
+                        continue;
+                    };
+                    let mut out = b.to_time_bucket();
+                    let port_tags: Vec<String> = b.ports.keys().cloned().collect();
+                    for tag in port_tags {
+                        if entries >= 4096 {
+                            break;
+                        }
+                        if let Some(p) = b.ports.remove(&tag) {
+                            out.ports.push(p);
+                            entries += 1;
+                        }
+                    }
+                    let user_keys: Vec<UserTrafficKey> = b.users.keys().cloned().collect();
+                    for uk in user_keys {
+                        if entries >= 4096 {
+                            break;
+                        }
+                        if let Some(u) = b.users.remove(&uk) {
+                            out.users.push(u);
+                            entries += 1;
+                        }
+                    }
+                    out.ports.sort_by(|a, b| a.inbound.cmp(&b.inbound));
+                    out.users.sort_by(|a, b| {
+                        a.inbound
+                            .cmp(&b.inbound)
+                            .then_with(|| a.user.cmp(&b.user))
+                    });
+                    report.buckets.push(out);
+                    // Node total emitted once; remaining port/user rows keep same UTC timestamp.
+                    b.upload = 0;
+                    b.download = 0;
+                    b.upload_rate = 0;
+                    b.download_rate = 0;
+                    b.tcp_connections = 0;
+                    b.udp_connections = 0;
+                    if b.ports.is_empty() && b.users.is_empty() {
+                        empty_keys.push(key);
+                    }
                     if entries >= 4096 {
                         break;
                     }
-                    if let Some(p) = b.ports.remove(&tag) {
-                        out.ports.push(p);
-                        entries += 1;
-                    }
                 }
-                let user_keys: Vec<UserTrafficKey> = b.users.keys().cloned().collect();
-                for uk in user_keys {
-                    if entries >= 4096 {
-                        break;
-                    }
-                    if let Some(u) = b.users.remove(&uk) {
-                        out.users.push(u);
-                        entries += 1;
-                    }
+                for key in empty_keys {
+                    self.buckets.remove(&key);
                 }
-                out.ports.sort_by(|a, b| a.inbound.cmp(&b.inbound));
-                out.users.sort_by(|a, b| {
-                    a.inbound
-                        .cmp(&b.inbound)
-                        .then_with(|| a.user.cmp(&b.user))
-                });
-                report.buckets.push(out);
-                // Node total emitted once; remaining port/user rows keep same UTC timestamp.
-                b.upload = 0;
-                b.download = 0;
-                b.upload_rate = 0;
-                b.download_rate = 0;
-                b.tcp_connections = 0;
-                b.udp_connections = 0;
-                if b.ports.is_empty() && b.users.is_empty() {
-                    empty_keys.push(key);
-                }
-                if entries >= 4096 {
-                    break;
-                }
+                self.report = Some(report);
+                self.pending_ports.clear();
+                self.pending_users.clear();
+                self.peak_upload = 0;
+                self.peak_download = 0;
             }
-            for key in empty_keys {
-                self.buckets.remove(&key);
-            }
-            self.report = Some(report);
-            self.pending_ports.clear();
-            self.pending_users.clear();
-            self.peak_upload = 0;
-            self.peak_download = 0;
         }
+        if exclusive_cutoff.is_some() && self.report.is_none() {
+            return None;
+        }
+        let mut snapshot = self.snapshot().unwrap_or(TrafficSnapshot {
+            unavailable: true,
+            ..Default::default()
+        });
         snapshot.accounting_version = ACCOUNTING_VERSION;
         snapshot.report = self.report.clone();
         snapshot.ports.clear();
         snapshot.users.clear();
-        snapshot
+        Some(snapshot)
     }
 
     pub(crate) fn acknowledge_report(&mut self, ack: TrafficAck) {
@@ -209,6 +241,14 @@ impl super::TrafficSampler {
     pub(crate) fn accounting_snapshot_inner(&self) -> TrafficSnapshot {
         let mut s = self.inner.lock().expect("traffic lock");
         s.build_accounting_snapshot()
+    }
+
+    pub(crate) fn closed_accounting_snapshot_inner(
+        &self,
+        now: DateTime<Utc>,
+    ) -> Option<TrafficSnapshot> {
+        let mut s = self.inner.lock().expect("traffic lock");
+        s.build_closed_accounting_snapshot(now)
     }
 }
 
@@ -369,5 +409,41 @@ mod tests {
         let next_report = next.report.unwrap();
         assert_eq!(next_report.sequence, report.sequence + 1);
         assert_eq!(next_report.buckets[0].upload, 50);
+    }
+
+    #[test]
+    fn closed_accounting_snapshot_waits_for_minute_rollover() {
+        use chrono::TimeZone;
+        let sampler = TrafficSampler::new();
+        let t0 = Utc.with_ymd_and_hms(2026, 6, 1, 12, 0, 15).unwrap();
+        {
+            let mut s = sampler.inner.lock().unwrap();
+            s.available = true;
+            s.have_sample = true;
+            s.last_sample = t0;
+            s.bucket(t0).upload = 123;
+        }
+        // Same minute: nothing closed yet -> returns None.
+        assert!(sampler
+            .closed_accounting_snapshot(t0 + Duration::seconds(30))
+            .is_none());
+
+        // Next minute: previous minute is now closed -> emits report.
+        let t1 = t0 + Duration::minutes(1);
+        let snap = sampler
+            .closed_accounting_snapshot(t1)
+            .expect("closed minute should emit report");
+        let report = snap.report.expect("report present");
+        assert_eq!(report.buckets.len(), 1);
+        assert_eq!(report.buckets[0].upload, 123);
+
+        // Unacked report continues to be returned for retry until acked.
+        assert!(sampler.closed_accounting_snapshot(t1).is_some());
+        sampler.acknowledge_report(TrafficAck {
+            session: report.session,
+            sequence: report.sequence,
+        });
+        // After ack, no closed buckets remain -> returns None again.
+        assert!(sampler.closed_accounting_snapshot(t1).is_none());
     }
 }

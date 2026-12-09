@@ -49,11 +49,19 @@ type Hub struct {
 
 // NewHub builds a Hub bound to a database.
 func NewHub(db *gorm.DB) *Hub {
-	return &Hub{
+	h := &Hub{
 		db: db, conns: map[uint]*agentConn{}, live: newLiveHub(),
 		telemetry: newLiveTelemetryStore(), state: newKeyedMutex[uint](),
 		traffic: newTrafficWriter(db),
 	}
+	h.live.onSubscriberChange = func(serverID uint, active bool) {
+		ttl := 0
+		if active {
+			ttl = 90
+		}
+		h.sendLiveMetrics(serverID, active, ttl)
+	}
+	return h
 }
 
 func (h *Hub) applyServerTelemetry(srv *model.Server) {
@@ -61,6 +69,65 @@ func (h *Hub) applyServerTelemetry(srv *model.Server) {
 		return
 	}
 	h.telemetry.overlay(srv)
+}
+
+func (h *Hub) matchesConfigHash(serverID uint, hash string) bool {
+	if h == nil || hash == "" {
+		return false
+	}
+	ac := h.connection(serverID)
+	if ac == nil {
+		return false
+	}
+	ac.mu.Lock()
+	matched := ac.configSHA256 != "" && ac.configSHA256 == hash
+	ac.mu.Unlock()
+	return matched
+}
+
+func (h *Hub) setConfigHash(serverID uint, hash string) {
+	if h == nil {
+		return
+	}
+	ac := h.connection(serverID)
+	if ac == nil {
+		return
+	}
+	ac.mu.Lock()
+	ac.configSHA256 = hash
+	ac.mu.Unlock()
+}
+
+func (h *Hub) sendLiveMetrics(serverID uint, enable bool, ttlSeconds int) {
+	if h == nil {
+		return
+	}
+	ac := h.connection(serverID)
+	if ac == nil {
+		return
+	}
+	ac.mu.Lock()
+	supported := ac.capabilities["live_on_demand"]
+	ac.mu.Unlock()
+	if !supported {
+		return
+	}
+	env, err := protocol.NewEnvelope(protocol.CmdLiveMetrics, "", protocol.LiveMetricsCmd{
+		Enable:     enable,
+		TTLSeconds: ttlSeconds,
+	})
+	if err != nil {
+		return
+	}
+	select {
+	case ac.send <- env:
+	case <-ac.done:
+	default:
+	}
+}
+
+func (h *Hub) renewLiveMetrics(serverID uint) {
+	h.sendLiveMetrics(serverID, true, 90)
 }
 
 // agentConn is one live agent WebSocket connection.
@@ -73,22 +140,25 @@ type agentConn struct {
 	done     chan struct{}
 	stopped  chan struct{}
 
-	mu      sync.Mutex
-	pending map[string]chan protocol.CommandResultEvt
-	closed  bool
+	mu           sync.Mutex
+	pending      map[string]chan protocol.CommandResultEvt
+	closed       bool
+	configSHA256 string
+	capabilities map[string]bool
 }
 
 // register installs a connection for a server, displacing any previous one.
 func (h *Hub) register(serverID uint, remoteIP string, conn *websocket.Conn) *agentConn {
 	ac := &agentConn{
-		serverID: serverID,
-		remoteIP: remoteIP,
-		conn:     conn,
-		send:     make(chan protocol.Envelope, 64),
-		hub:      h,
-		done:     make(chan struct{}),
-		stopped:  make(chan struct{}),
-		pending:  map[string]chan protocol.CommandResultEvt{},
+		serverID:     serverID,
+		remoteIP:     remoteIP,
+		conn:         conn,
+		send:         make(chan protocol.Envelope, 64),
+		hub:          h,
+		done:         make(chan struct{}),
+		stopped:      make(chan struct{}),
+		pending:      map[string]chan protocol.CommandResultEvt{},
+		capabilities: map[string]bool{},
 	}
 	unlockState := h.state.lock(serverID)
 	h.mu.Lock()
@@ -430,6 +500,15 @@ func (h *Hub) onRegister(ac *agentConn, e protocol.RegisterEvt) {
 	}
 	serverID := ac.serverID
 	now := time.Now()
+	ac.mu.Lock()
+	ac.configSHA256 = e.ConfigSHA256
+	clear(ac.capabilities)
+	for _, capName := range e.Capabilities {
+		ac.capabilities[capName] = true
+	}
+	liveOnDemand := ac.capabilities["live_on_demand"]
+	ac.mu.Unlock()
+
 	h.telemetry.setRegistered(serverID, now, e.SingboxVersion)
 	updates := map[string]any{
 		"online":            true,
@@ -443,10 +522,35 @@ func (h *Hub) onRegister(ac *agentConn, e protocol.RegisterEvt) {
 		"singbox_version":   e.SingboxVersion,
 		"agent_url":         e.PanelURL,
 	}
-	if ip, ok := normalizedIPv4(e.PublicIP); ok {
-		updates["public_ip"] = ip
+	newIP, hasValidIP := normalizedIPv4(e.PublicIP)
+	if hasValidIP {
+		updates["public_ip"] = newIP
 	}
-	h.db.Model(&model.Server{}).Where("id = ?", serverID).Updates(updates)
+
+	// Only invalidate ControlPlaneSnapshot if fields that affect routing,
+	// subscription addresses, or sing-box stats capabilities changed.
+	var prev model.Server
+	structuralChange := true
+	if h.db.Select("public_ip", "singbox_installed", "singbox_version").First(&prev, serverID).Error == nil {
+		ipChanged := hasValidIP && prev.PublicIP != newIP
+		structuralChange = ipChanged ||
+			prev.SingboxInstalled != e.SingboxInstalled ||
+			prev.SingboxVersion != e.SingboxVersion
+	}
+	updateDB := h.db
+	if !structuralChange {
+		updateDB = withoutCacheInvalidation(h.db)
+	}
+	updateDB.Model(&model.Server{}).Where("id = ?", serverID).Updates(updates)
+
+	if liveOnDemand {
+		active := h.live.hasSubscribers(serverID)
+		ttl := 0
+		if active {
+			ttl = 90
+		}
+		h.sendLiveMetrics(serverID, active, ttl)
+	}
 	if h.AfterRegister != nil {
 		h.AfterRegister(serverID)
 	}

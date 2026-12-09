@@ -1,10 +1,11 @@
 //! Agent orchestrator: wires command handlers, traffic, and the WS client
 //! (Go `agent.go`).
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use sha2::{Digest, Sha256};
 use tokio::sync::Semaphore;
 use tracing::{info, warn};
 
@@ -121,12 +122,21 @@ fn result_data(id: String, data: impl serde::Serialize) -> CommandResultEvt {
     }
 }
 
+fn current_config_sha256() -> String {
+    match std::fs::read(CONFIG_FILE) {
+        Ok(bytes) if !bytes.is_empty() => hex::encode(Sha256::digest(&bytes)),
+        _ => String::new(),
+    }
+}
+
 /// Starts the agent: traffic loops, WS client, command dispatch until shutdown.
 pub async fn run(cfg: Config, shutdown: tokio::sync::watch::Receiver<bool>) {
     let client = Client::new(&cfg.panel_url, &cfg.token, cfg.insecure);
     let traffic = Arc::new(TrafficSampler::new());
     let log_stream = Arc::new(LogStreamer::new());
     let traffic_report_in_flight = Arc::new(AtomicBool::new(false));
+    let live_on_demand = Arc::new(AtomicBool::new(false));
+    let live_metrics_until = Arc::new(AtomicI64::new(0));
 
     let agent_version = cfg.agent_version.clone();
     let panel_url = cfg.panel_url.clone();
@@ -150,9 +160,12 @@ pub async fn run(cfg: Config, shutdown: tokio::sync::watch::Receiver<bool>) {
         let client_tr = Arc::clone(&client);
         let traffic_tr = Arc::clone(&traffic);
         let in_flight = Arc::clone(&traffic_report_in_flight);
+        let lod = Arc::clone(&live_on_demand);
+        let until = Arc::clone(&live_metrics_until);
         let mut shutdown_tr = shutdown.clone();
         tokio::spawn(async move {
-            traffic_report_loop(client_tr, traffic_tr, in_flight, &mut shutdown_tr).await;
+            traffic_report_loop(client_tr, traffic_tr, in_flight, lod, until, &mut shutdown_tr)
+                .await;
         });
     }
     {
@@ -185,6 +198,14 @@ pub async fn run(cfg: Config, shutdown: tokio::sync::watch::Receiver<bool>) {
                         tokio::time::timeout(Duration::from_secs(10), detect_public_ipv4())
                             .await
                             .unwrap_or_default();
+                    let active = tokio::time::timeout(Duration::from_secs(5), service_active())
+                        .await
+                        .unwrap_or(false);
+                    let config_sha256 = if active {
+                        current_config_sha256()
+                    } else {
+                        String::new()
+                    };
                     RegisterEvt {
                         agent_version: version_reg.clone(),
                         hostname: si.hostname,
@@ -196,6 +217,8 @@ pub async fn run(cfg: Config, shutdown: tokio::sync::watch::Receiver<bool>) {
                             || std::path::Path::new(SINGBOX_BINARY).exists(),
                         singbox_version: ver,
                         panel_url: panel_reg.clone(),
+                        config_sha256,
+                        capabilities: vec!["config_hash".into(), "live_on_demand".into()],
                     }
                 })
             })
@@ -235,6 +258,22 @@ pub async fn run(cfg: Config, shutdown: tokio::sync::watch::Receiver<bool>) {
             traffic_ack.acknowledge_report(ack);
         }));
 
+        let lod_cb = Arc::clone(&live_on_demand);
+        let until_cb = Arc::clone(&live_metrics_until);
+        cbs.on_live_metrics = Some(Arc::new(move |cmd| {
+            lod_cb.store(true, Ordering::SeqCst);
+            if cmd.enable {
+                let ttl = if cmd.ttl_seconds == 0 {
+                    90
+                } else {
+                    cmd.ttl_seconds.min(600)
+                } as i64;
+                until_cb.store(chrono::Utc::now().timestamp() + ttl, Ordering::SeqCst);
+            } else {
+                until_cb.store(0, Ordering::SeqCst);
+            }
+        }));
+
         let version_ready = agent_version.clone();
         cbs.on_connected = Some(Arc::new(move || {
             if let Err(e) = mark_agent_ready(&version_ready) {
@@ -245,7 +284,11 @@ pub async fn run(cfg: Config, shutdown: tokio::sync::watch::Receiver<bool>) {
         }));
 
         let log_disc = Arc::clone(&log_stream);
+        let lod_disc = Arc::clone(&live_on_demand);
+        let until_disc = Arc::clone(&live_metrics_until);
         cbs.on_disconnected = Some(Arc::new(move || {
+            lod_disc.store(false, Ordering::SeqCst);
+            until_disc.store(0, Ordering::SeqCst);
             let log_disc = Arc::clone(&log_disc);
             tokio::spawn(async move {
                 log_disc.stop().await;
@@ -283,6 +326,8 @@ async fn traffic_report_loop(
     client: Arc<Client>,
     traffic: Arc<TrafficSampler>,
     in_flight: Arc<AtomicBool>,
+    live_on_demand: Arc<AtomicBool>,
+    live_metrics_until: Arc<AtomicI64>,
     shutdown: &mut tokio::sync::watch::Receiver<bool>,
 ) {
     let mut ticker = tokio::time::interval(Duration::from_secs(3));
@@ -297,7 +342,10 @@ async fn traffic_report_loop(
                 }
             }
             _ = ticker.tick() => {
-                report_traffic(&client, &traffic, &in_flight).await;
+                let now = chrono::Utc::now();
+                let live_active = !live_on_demand.load(Ordering::SeqCst)
+                    || now.timestamp() < live_metrics_until.load(Ordering::SeqCst);
+                report_traffic(&client, &traffic, &in_flight, live_active, now).await;
             }
         }
     }
@@ -307,6 +355,8 @@ async fn report_traffic(
     client: &Client,
     traffic: &TrafficSampler,
     in_flight: &Arc<AtomicBool>,
+    live_active: bool,
+    now: chrono::DateTime<chrono::Utc>,
 ) {
     if in_flight
         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
@@ -314,7 +364,15 @@ async fn report_traffic(
     {
         return;
     }
-    let snap = traffic.accounting_snapshot();
+    let snap = if live_active {
+        Some(traffic.accounting_snapshot())
+    } else {
+        traffic.closed_accounting_snapshot(now)
+    };
+    let Some(snap) = snap else {
+        in_flight.store(false, Ordering::SeqCst);
+        return;
+    };
     let flag = Arc::clone(in_flight);
     let evt = TrafficEvt {
         traffic: Some(snap),

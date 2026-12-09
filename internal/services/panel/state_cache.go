@@ -34,6 +34,7 @@ const (
 	dirtyUsers
 	dirtyUserOrders
 	dirtyQuota
+	dirtyIdentities
 )
 
 // cacheInvalidatingConnPool wraps the writer *sql.DB so mutations performed
@@ -278,20 +279,39 @@ type panelState struct {
 	snapMu   sync.Mutex
 	snapshot atomic.Pointer[controlPlaneSnapshot]
 
-	authMu       sync.RWMutex
-	authByID     map[uint]cachedUserAuth
-	userBySubTok map[string]*model.User
-	userByID     map[uint]*model.User
-	orderByUser  map[uint][]model.UserNodeOrder
+	authMu          sync.RWMutex
+	authByID        map[uint]cachedUserAuth
+	userBySubTok    map[string]*model.User
+	userByID        map[uint]*model.User
+	orderByUser     map[uint][]model.UserNodeOrder
+	enabledUsers    []model.User
+	enabledUsersGen uint64
 
-	quotaMu      sync.RWMutex
-	quotaEntries map[uint]quotaCacheEntry
-	quotaGen     atomic.Uint64
+	quotaMu        sync.RWMutex
+	quotaEntries   map[uint]quotaCacheEntry
+	quotaGen       atomic.Uint64
+	traffic30d     map[uint]userBucketValue
+	traffic30dHour time.Time
 
-	subMu      sync.Mutex
-	subLRU     *list.List
-	subMap     map[subCacheKey]*list.Element
-	subBytes   int
+	idMu               sync.RWMutex
+	verifiedIdentities map[trafficIdentityKey]trafficIdentityOwner
+	idGen              atomic.Uint64
+
+	subMu    sync.Mutex
+	subLRU   *list.List
+	subMap   map[subCacheKey]*list.Element
+	subBytes int
+}
+
+type trafficIdentityKey struct {
+	serverID  uint
+	inboundID uint
+	name      string
+}
+
+type trafficIdentityOwner struct {
+	userID  uint
+	userKey string
 }
 
 func newPanelState(writerDB, readDB *gorm.DB) *panelState {
@@ -300,18 +320,20 @@ func newPanelState(writerDB, readDB *gorm.DB) *panelState {
 		rdb = writerDB
 	}
 	st := &panelState{
-		readDB:       rdb,
-		authByID:     make(map[uint]cachedUserAuth),
-		userBySubTok: make(map[string]*model.User),
-		userByID:     make(map[uint]*model.User),
-		orderByUser:  make(map[uint][]model.UserNodeOrder),
-		quotaEntries: make(map[uint]quotaCacheEntry),
-		subLRU:       list.New(),
-		subMap:       make(map[subCacheKey]*list.Element),
+		readDB:             rdb,
+		authByID:           make(map[uint]cachedUserAuth),
+		userBySubTok:       make(map[string]*model.User),
+		userByID:           make(map[uint]*model.User),
+		orderByUser:        make(map[uint][]model.UserNodeOrder),
+		quotaEntries:       make(map[uint]quotaCacheEntry),
+		verifiedIdentities: make(map[trafficIdentityKey]trafficIdentityOwner),
+		subLRU:             list.New(),
+		subMap:             make(map[subCacheKey]*list.Element),
 	}
 	st.configGen.Store(1)
 	st.userGen.Store(1)
 	st.quotaGen.Store(1)
+	st.idGen.Store(1)
 	st.registerCallbacks(writerDB)
 	return st
 }
@@ -361,6 +383,8 @@ func (st *panelState) registerCallbacks(db *gorm.DB) {
 			flags = dirtyConfig
 		case "traffic_user_hourly":
 			flags = dirtyQuota
+		case "user_traffic_identities":
+			flags = dirtyIdentities
 		default:
 			return
 		}
@@ -402,6 +426,9 @@ func (st *panelState) applyInvalidation(flags uint32) {
 	if flags&dirtyQuota != 0 {
 		st.invalidateQuota()
 	}
+	if flags&dirtyIdentities != 0 {
+		st.invalidateIdentities()
+	}
 }
 
 func (st *panelState) invalidateConfig() {
@@ -421,6 +448,8 @@ func (st *panelState) invalidateUsers() {
 	clear(st.authByID)
 	clear(st.userBySubTok)
 	clear(st.userByID)
+	st.enabledUsers = nil
+	st.enabledUsersGen = 0
 	st.authMu.Unlock()
 }
 
@@ -441,7 +470,19 @@ func (st *panelState) invalidateQuota() {
 	st.quotaGen.Add(1)
 	st.quotaMu.Lock()
 	clear(st.quotaEntries)
+	st.traffic30d = nil
+	st.traffic30dHour = time.Time{}
 	st.quotaMu.Unlock()
+}
+
+func (st *panelState) invalidateIdentities() {
+	if st == nil {
+		return
+	}
+	st.idGen.Add(1)
+	st.idMu.Lock()
+	clear(st.verifiedIdentities)
+	st.idMu.Unlock()
 }
 
 // getSnapshot returns the current immutable control-plane snapshot, rebuilding
@@ -819,25 +860,150 @@ func (st *panelState) batchCycleUsage(db *gorm.DB, users []model.User, now time.
 }
 
 // addCommittedUserTraffic incrementally folds newly committed per-user hourly
-// deltas into cached QuotaLedger entries without re-querying the database.
+// deltas into cached QuotaLedger and 30d-total entries without re-querying DB.
 func (st *panelState) addCommittedUserTraffic(values map[userBucketKey]userBucketValue) {
 	if st == nil || len(values) == 0 {
 		return
 	}
 	st.quotaMu.Lock()
 	defer st.quotaMu.Unlock()
+	cutoff30d := st.traffic30dHour.Add(-30 * 24 * time.Hour)
 	for key, val := range values {
-		entry, ok := st.quotaEntries[key.UserID]
-		if !ok {
-			continue
-		}
 		bucketUTC := key.Bucket.UTC()
-		if !bucketUTC.Before(entry.usage.Start.UTC().Truncate(time.Hour)) && bucketUTC.Before(entry.usage.NextReset.UTC()) {
-			entry.usage.Upload += val.Upload
-			entry.usage.Download += val.Download
-			st.quotaEntries[key.UserID] = entry
+		if entry, ok := st.quotaEntries[key.UserID]; ok {
+			if !bucketUTC.Before(entry.usage.Start.UTC().Truncate(time.Hour)) && bucketUTC.Before(entry.usage.NextReset.UTC()) {
+				entry.usage.Upload += val.Upload
+				entry.usage.Download += val.Download
+				st.quotaEntries[key.UserID] = entry
+			}
+		}
+		if st.traffic30d != nil && !bucketUTC.Before(cutoff30d) {
+			cur := st.traffic30d[key.UserID]
+			cur.Upload += val.Upload
+			cur.Download += val.Download
+			st.traffic30d[key.UserID] = cur
 		}
 	}
+}
+
+// getEnabledUsers returns a read-only slice of enabled users ordered by id,
+// cached per userGen so bulk config builds share one query instead of N*M.
+func (st *panelState) getEnabledUsers(db *gorm.DB) ([]model.User, error) {
+	var genBefore uint64
+	if st != nil {
+		genBefore = st.userGen.Load()
+		st.authMu.RLock()
+		if st.enabledUsers != nil && st.enabledUsersGen == genBefore {
+			users := st.enabledUsers
+			st.authMu.RUnlock()
+			return users, nil
+		}
+		st.authMu.RUnlock()
+	}
+	var users []model.User
+	if err := db.Where("enabled = ?", true).Order("id").Find(&users).Error; err != nil {
+		return nil, err
+	}
+	if st != nil && st.userGen.Load() == genBefore {
+		st.authMu.Lock()
+		if st.userGen.Load() == genBefore {
+			st.enabledUsers = users
+			st.enabledUsersGen = genBefore
+		}
+		st.authMu.Unlock()
+	}
+	return users, nil
+}
+
+// userTrafficTotals30d returns cached 30-day per-user traffic totals for the
+// current UTC hour, updated incrementally as new traffic commits.
+func (st *panelState) userTrafficTotals30d(db *gorm.DB, now time.Time) (map[uint]userBucketValue, error) {
+	hour := now.UTC().Truncate(time.Hour)
+	if st != nil {
+		st.quotaMu.RLock()
+		if st.traffic30d != nil && st.traffic30dHour.Equal(hour) {
+			cp := make(map[uint]userBucketValue, len(st.traffic30d))
+			for k, v := range st.traffic30d {
+				cp[k] = v
+			}
+			st.quotaMu.RUnlock()
+			return cp, nil
+		}
+		st.quotaMu.RUnlock()
+	}
+	var genBefore uint64
+	if st != nil {
+		genBefore = st.quotaGen.Load()
+	}
+	totals, err := userTrafficTotalsSince(db, hour.Add(-30*24*time.Hour))
+	if err != nil {
+		return nil, err
+	}
+	if st != nil && st.quotaGen.Load() == genBefore {
+		st.quotaMu.Lock()
+		if st.quotaGen.Load() == genBefore {
+			stored := make(map[uint]userBucketValue, len(totals))
+			for k, v := range totals {
+				stored[k] = v
+			}
+			st.traffic30d = stored
+			st.traffic30dHour = hour
+		}
+		st.quotaMu.Unlock()
+	}
+	return totals, nil
+}
+
+// rememberProxyTrafficIdentitiesCached avoids redundant DB write transactions
+// during config rebuilds for identities already verified in memory.
+func (st *panelState) rememberProxyTrafficIdentitiesCached(db *gorm.DB, rows []model.UserTrafficIdentity) error {
+	if len(rows) == 0 {
+		return nil
+	}
+	if st == nil {
+		return rememberProxyTrafficIdentities(db, rows)
+	}
+	genBefore := st.idGen.Load()
+	var unseen []model.UserTrafficIdentity
+	st.idMu.RLock()
+	for _, row := range rows {
+		key := trafficIdentityKey{serverID: row.ServerID, inboundID: row.InboundID, name: row.Name}
+		if owner, ok := st.verifiedIdentities[key]; ok {
+			if owner.userID != row.UserID || owner.userKey != row.UserKey {
+				st.idMu.RUnlock()
+				return fmt.Errorf("proxy traffic identity already belongs to another account")
+			}
+			continue
+		}
+		unseen = append(unseen, row)
+	}
+	st.idMu.RUnlock()
+	if len(unseen) == 0 {
+		return nil
+	}
+	type inboundGroupKey struct{ serverID, inboundID uint }
+	groups := make(map[inboundGroupKey][]model.UserTrafficIdentity)
+	for _, row := range unseen {
+		gk := inboundGroupKey{serverID: row.ServerID, inboundID: row.InboundID}
+		groups[gk] = append(groups[gk], row)
+	}
+	writeDB := withoutCacheInvalidation(db)
+	for _, batch := range groups {
+		if err := rememberProxyTrafficIdentities(writeDB, batch); err != nil {
+			return err
+		}
+	}
+	if st.idGen.Load() == genBefore {
+		st.idMu.Lock()
+		if st.idGen.Load() == genBefore {
+			for _, row := range unseen {
+				key := trafficIdentityKey{serverID: row.ServerID, inboundID: row.InboundID, name: row.Name}
+				st.verifiedIdentities[key] = trafficIdentityOwner{userID: row.UserID, userKey: row.UserKey}
+			}
+		}
+		st.idMu.Unlock()
+	}
+	return nil
 }
 
 // ---------- Subscription Response LRU Cache ----------

@@ -573,7 +573,7 @@ func (a *App) listUsers(c *gin.Context) {
 	if a.hub != nil && a.hub.traffic != nil && a.hub.traffic.hasPending() {
 		a.flushTraffic()
 	}
-	traffic30d, err := userTrafficTotalsSince(rdb, now.Add(-30*24*time.Hour))
+	traffic30d, err := a.state.userTrafficTotals30d(rdb, now)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return

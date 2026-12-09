@@ -174,6 +174,15 @@ impl TrafficSampler {
         self.accounting_snapshot_inner()
     }
 
+    /// Returns a snapshot only when a closed UTC-minute bucket or an
+    /// unacknowledged report is ready to send (idle v3 panel mode).
+    pub fn closed_accounting_snapshot(
+        &self,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Option<TrafficSnapshot> {
+        self.closed_accounting_snapshot_inner(now)
+    }
+
     /// Clears the frozen report only when session+sequence match.
     pub fn acknowledge_report(&self, ack: TrafficAck) {
         let mut s = self.inner.lock().expect("traffic lock");

@@ -37,6 +37,10 @@ type liveHub struct {
 	// recentTraffic keeps the last 120 samples (≈6 min at 3s interval) per server
 	// so a newly connected SSE client gets immediate history instead of an empty chart.
 	recentTraffic map[uint][]liveEvent
+
+	// onSubscriberChange, if set, is called outside mu when a server transitions
+	// between 0 and >=1 active SSE subscribers.
+	onSubscriberChange func(serverID uint, active bool)
 }
 
 func newLiveHub() *liveHub {
@@ -46,16 +50,28 @@ func newLiveHub() *liveHub {
 	}
 }
 
+func (lh *liveHub) hasSubscribers(serverID uint) bool {
+	lh.mu.Lock()
+	n := len(lh.subs[serverID])
+	lh.mu.Unlock()
+	return n > 0
+}
+
 // subscribe registers an SSE subscriber for a server and returns the subscription
 // plus a backlog of recent samples.
 func (lh *liveHub) subscribe(serverID uint) (*trafficSub, []liveEvent) {
 	sub := &trafficSub{ch: make(chan liveEvent, 64)}
 	lh.mu.Lock()
+	wasEmpty := len(lh.subs[serverID]) == 0
 	lh.subs[serverID] = append(lh.subs[serverID], sub)
 	recent := lh.recentTraffic[serverID]
 	backlog := make([]liveEvent, len(recent))
 	copy(backlog, recent)
+	hook := lh.onSubscriberChange
 	lh.mu.Unlock()
+	if wasEmpty && hook != nil {
+		hook(serverID, true)
+	}
 	return sub, backlog
 }
 
@@ -68,11 +84,17 @@ func (lh *liveHub) unsubscribe(serverID uint, sub *trafficSub) {
 			break
 		}
 	}
+	nowEmpty := false
 	if len(lh.subs[serverID]) == 0 {
 		delete(lh.subs, serverID)
+		nowEmpty = true
 	}
+	hook := lh.onSubscriberChange
 	lh.mu.Unlock()
 	close(sub.ch)
+	if nowEmpty && hook != nil {
+		hook(serverID, false)
+	}
 }
 
 // publishTraffic stores a traffic sample in the rolling window and broadcasts

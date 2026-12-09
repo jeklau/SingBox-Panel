@@ -173,6 +173,7 @@ func (a *App) handleTrafficSSE(c *gin.Context) {
 			if !a.auth.sessionActive(ctx, claims) {
 				return
 			}
+			a.hub.renewLiveMetrics(serverID)
 			if _, err := io.WriteString(c.Writer, ": heartbeat\n\n"); err != nil {
 				return
 			}

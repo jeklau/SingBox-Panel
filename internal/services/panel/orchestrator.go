@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -30,6 +31,7 @@ type Orchestrator struct {
 	// outbounds keep their imported snapshot.
 	app *App
 
+	pushSem      chan struct{}
 	asyncMu      sync.Mutex
 	asyncRunning map[uint]bool
 	asyncPending map[uint]bool
@@ -42,6 +44,25 @@ func (o *Orchestrator) appOrFallback() *App {
 		return o.app
 	}
 	return &App{db: o.db}
+}
+
+func (o *Orchestrator) rdb() *gorm.DB {
+	if o.app != nil {
+		return o.app.rdb()
+	}
+	return o.db
+}
+
+func (o *Orchestrator) state() *panelState {
+	if o.app != nil {
+		return o.app.state
+	}
+	return nil
+}
+
+func sha256Hex(raw []byte) string {
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:])
 }
 
 type ConfigApplyState string
@@ -65,8 +86,12 @@ type ConfigApplyResult struct {
 // NewOrchestrator builds an Orchestrator.
 func NewOrchestrator(db *gorm.DB, hub *Hub) *Orchestrator {
 	return &Orchestrator{
-		db: db, hub: hub, locks: newKeyedMutex[uint](),
-		asyncRunning: make(map[uint]bool), asyncPending: make(map[uint]bool),
+		db:           db,
+		hub:          hub,
+		locks:        newKeyedMutex[uint](),
+		pushSem:      make(chan struct{}, max(16, runtime.NumCPU()*8)),
+		asyncRunning: make(map[uint]bool),
+		asyncPending: make(map[uint]bool),
 	}
 }
 
@@ -82,53 +107,128 @@ func (o *Orchestrator) BuildServerConfig(srv *model.Server) ([]byte, error) {
 		}
 		return append([]byte(nil), srv.RawConfig...), nil
 	}
-	var inbounds []model.Inbound
-	if err := o.db.Where("server_id = ? AND enabled = ?", srv.ID, true).Find(&inbounds).Error; err != nil {
-		return nil, fmt.Errorf("load inbounds for server %d: %w", srv.ID, err)
-	}
 
-	ins := make([]singbox.InboundInput, 0, len(inbounds))
-	for _, ib := range inbounds {
-		var st singbox.InboundSettings
-		if len(ib.Settings) > 0 {
-			if err := json.Unmarshal(ib.Settings, &st); err != nil {
-				return nil, fmt.Errorf("inbound %q settings: %w", ib.Tag, err)
+	rdb := o.rdb()
+	st := o.state()
+
+	var (
+		parsedInbounds []parsedInbound
+		inbounds       []model.Inbound
+		templates      map[uint]*model.SubscriptionTemplate
+	)
+	if st != nil {
+		snap, err := st.getSnapshot(rdb)
+		if err != nil {
+			return nil, fmt.Errorf("load inbounds for server %d: %w", srv.ID, err)
+		}
+		parsedInbounds = snap.enabledInbounds[srv.ID]
+		templates = snap.enabledTemplates
+		inbounds = make([]model.Inbound, len(parsedInbounds))
+		for i := range parsedInbounds {
+			inbounds[i] = parsedInbounds[i].row
+		}
+	} else {
+		if err := rdb.Where("server_id = ? AND enabled = ?", srv.ID, true).Find(&inbounds).Error; err != nil {
+			return nil, fmt.Errorf("load inbounds for server %d: %w", srv.ID, err)
+		}
+		parsedInbounds = make([]parsedInbound, len(inbounds))
+		for i := range inbounds {
+			ib := inbounds[i]
+			var cfg singbox.InboundSettings
+			var parseErr error
+			if len(ib.Settings) > 0 {
+				parseErr = json.Unmarshal(ib.Settings, &cfg)
+			}
+			parsedInbounds[i] = parsedInbound{
+				row:         ib,
+				settings:    cfg,
+				settingsErr: parseErr,
+				multiUser:   parseErr == nil && cfg.UseMultiUser(string(ib.Type)),
 			}
 		}
-		if err := st.ValidateMultiUser(string(ib.Type)); err != nil {
-			return nil, fmt.Errorf("inbound %q settings: %w", ib.Tag, err)
+	}
+
+	var multiUserIDs []uint
+	for i := range parsedInbounds {
+		pi := &parsedInbounds[i]
+		if pi.settingsErr != nil {
+			return nil, fmt.Errorf("inbound %q settings: %w", pi.row.Tag, pi.settingsErr)
 		}
+		if err := pi.settings.ValidateMultiUser(string(pi.row.Type)); err != nil {
+			return nil, fmt.Errorf("inbound %q settings: %w", pi.row.Tag, err)
+		}
+		if pi.multiUser {
+			multiUserIDs = append(multiUserIDs, pi.row.ID)
+		}
+	}
+
+	var (
+		enabledUsers     []model.User
+		quotaByUser      map[uint]quotaUsage
+		routingByInbound map[uint][]singbox.ProxyUser
+		now              = time.Now()
+	)
+	if len(multiUserIDs) > 0 {
+		var err error
+		enabledUsers, err = st.getEnabledUsers(rdb)
+		if err != nil {
+			return nil, fmt.Errorf("load users for server %d: %w", srv.ID, err)
+		}
+		if templates == nil {
+			templates, err = enabledTemplates(rdb)
+			if err != nil {
+				return nil, fmt.Errorf("load templates for server %d: %w", srv.ID, err)
+			}
+		}
+		quotaByUser, err = st.batchCycleUsage(rdb, enabledUsers, now)
+		if err != nil {
+			return nil, fmt.Errorf("load quota usage for server %d: %w", srv.ID, err)
+		}
+		routingByInbound, err = routingIdentitiesForInboundsBatch(rdb, srv, multiUserIDs)
+		if err != nil {
+			return nil, fmt.Errorf("load routing users for server %d: %w", srv.ID, err)
+		}
+	}
+
+	ins := make([]singbox.InboundInput, 0, len(parsedInbounds))
+	var allTrafficIdentities []model.UserTrafficIdentity
+	for i := range parsedInbounds {
+		pi := &parsedInbounds[i]
+		ib := pi.row
+		cfg := pi.settings
 		var users []singbox.ProxyUser
-		if st.UseMultiUser(string(ib.Type)) {
-			st.SingleUser = false
-			loadedUsers, loadErr := proxyUsersForInbound(o.db, &ib, st)
+		if pi.multiUser {
+			cfg.SingleUser = false
+			loadedUsers, trafficIDs, loadErr := proxyUsersForInboundPreloaded(srv, &ib, cfg, enabledUsers, templates, quotaByUser, now)
 			if loadErr != nil {
 				return nil, fmt.Errorf("load users for inbound %q: %w", ib.Tag, loadErr)
 			}
 			users = loadedUsers
-			// Other servers may route through this inbound; each consumer needs
-			// its own dedicated credential in this server's config.
-			routingUsers, routeErr := routingIdentitiesForInbound(o.db, srv, ib.ID)
-			if routeErr != nil {
-				return nil, fmt.Errorf("load routing users for inbound %q: %w", ib.Tag, routeErr)
+			allTrafficIdentities = append(allTrafficIdentities, trafficIDs...)
+			if routingUsers := routingByInbound[ib.ID]; len(routingUsers) > 0 {
+				users = append(users, routingUsers...)
 			}
-			users = append(users, routingUsers...)
 		} else {
-			st.MultiUser = false
-			st.SingleUser = true
+			cfg.MultiUser = false
+			cfg.SingleUser = true
 		}
 		ins = append(ins, singbox.InboundInput{
 			Tag:        ib.Tag,
 			Type:       string(ib.Type),
 			ListenPort: ib.ListenPort,
-			Settings:   st,
+			Settings:   cfg,
 			Users:      users,
 		})
+	}
+	if len(allTrafficIdentities) > 0 {
+		if err := st.rememberProxyTrafficIdentitiesCached(o.db, allTrafficIdentities); err != nil {
+			return nil, fmt.Errorf("register proxy traffic identities: %w", err)
+		}
 	}
 
 	// Outbounds (direct + landing proxies).
 	var obRows []model.Outbound
-	if err := o.db.Where("server_id = ?", srv.ID).Order("sort").Find(&obRows).Error; err != nil {
+	if err := rdb.Where("server_id = ?", srv.ID).Order("sort").Find(&obRows).Error; err != nil {
 		return nil, fmt.Errorf("load outbounds for server %d: %w", srv.ID, err)
 	}
 	obs := make([]singbox.OutboundInput, 0, len(obRows))
@@ -164,7 +264,7 @@ func (o *Orchestrator) BuildServerConfig(srv *model.Server) ([]byte, error) {
 
 	// Route rules.
 	var ruleRows []model.RouteRule
-	if err := o.db.Where("server_id = ? AND enabled = ?", srv.ID, true).Order("sort").Find(&ruleRows).Error; err != nil {
+	if err := rdb.Where("server_id = ? AND enabled = ?", srv.ID, true).Order("sort").Find(&ruleRows).Error; err != nil {
 		return nil, fmt.Errorf("load route rules for server %d: %w", srv.ID, err)
 	}
 	rules := make([]singbox.RuleInput, 0, len(ruleRows))
@@ -181,7 +281,7 @@ func (o *Orchestrator) BuildServerConfig(srv *model.Server) ([]byte, error) {
 
 	// Rule-sets.
 	var rsRows []model.RuleSet
-	if err := o.db.Where("server_id = ?", srv.ID).Find(&rsRows).Error; err != nil {
+	if err := rdb.Where("server_id = ?", srv.ID).Find(&rsRows).Error; err != nil {
 		return nil, fmt.Errorf("load rule sets for server %d: %w", srv.ID, err)
 	}
 	rsets := make([]singbox.RuleSetInput, 0, len(rsRows))
@@ -285,12 +385,19 @@ func (o *Orchestrator) PushConfigWithTimeout(ctx context.Context, serverID uint,
 
 func (o *Orchestrator) pushConfigUnlocked(ctx context.Context, serverID uint) error {
 	var srv model.Server
-	if err := o.db.First(&srv, serverID).Error; err != nil {
+	if err := o.rdb().First(&srv, serverID).Error; err != nil {
 		return err
 	}
 	raw, err := o.BuildServerConfig(&srv)
 	if err == nil {
+		cfgHash := sha256Hex(raw)
+		if srv.ProxySyncRevision <= srv.ProxySyncAppliedRevision && o.hub.matchesConfigHash(serverID, cfgHash) {
+			return nil
+		}
 		_, err = o.hub.SendCommand(ctx, serverID, protocol.CmdApplyConfig, protocol.ApplyConfigCmd{Config: raw})
+		if err == nil {
+			o.hub.setConfigHash(serverID, cfgHash)
+		}
 	}
 	if srv.ProxySyncRevision > srv.ProxySyncAppliedRevision {
 		updates := map[string]any{"proxy_sync_failed": err != nil && !errors.Is(err, ErrAgentOffline)}
@@ -342,6 +449,7 @@ func (o *Orchestrator) applyRawConfigUnlocked(ctx context.Context, serverID uint
 		}
 		return res, err
 	}
+	o.hub.setConfigHash(serverID, sha256Hex(raw))
 	return res, nil
 }
 
@@ -389,7 +497,13 @@ func (o *Orchestrator) PushConfigAsync(serverID uint) {
 		for {
 			var err error
 			for attempt := 1; attempt <= asyncPushAttempts; attempt++ {
+				if o.pushSem != nil {
+					o.pushSem <- struct{}{}
+				}
 				err = o.PushConfigWithTimeout(context.Background(), serverID, 60*time.Second)
+				if o.pushSem != nil {
+					<-o.pushSem
+				}
 				if err == nil || errors.Is(err, ErrAgentOffline) {
 					break
 				}
@@ -430,33 +544,51 @@ func (o *Orchestrator) PushConfigIfManaged(serverID uint) {
 }
 
 func (o *Orchestrator) serverIsManaged(serverID uint) (bool, error) {
+	rdb := o.rdb()
+	if st := o.state(); st != nil {
+		if snap, err := st.getSnapshot(rdb); err == nil {
+			srv := snap.serverByID[serverID]
+			if srv == nil {
+				return false, gorm.ErrRecordNotFound
+			}
+			if srv.EffectiveConfigMode() == model.ConfigModeRaw || srv.ConfigInitialized ||
+				snap.inboundCounts[serverID] > 0 || snap.outboundCounts[serverID] > 0 || snap.ruleCounts[serverID] > 0 {
+				return true, nil
+			}
+			var n int64
+			if err := rdb.Model(&model.RuleSet{}).Where("server_id = ?", serverID).Count(&n).Error; err != nil {
+				return false, err
+			}
+			return n > 0, nil
+		}
+	}
 	var srv model.Server
-	if err := o.db.Select("config_mode", "raw_config", "config_initialized").First(&srv, serverID).Error; err != nil {
+	if err := rdb.Select("config_mode", "raw_config", "config_initialized").First(&srv, serverID).Error; err != nil {
 		return false, err
 	}
 	if srv.EffectiveConfigMode() == model.ConfigModeRaw || srv.ConfigInitialized {
 		return true, nil
 	}
 	var n int64
-	if err := o.db.Model(&model.Inbound{}).Where("server_id = ?", serverID).Count(&n).Error; err != nil {
+	if err := rdb.Model(&model.Inbound{}).Where("server_id = ?", serverID).Count(&n).Error; err != nil {
 		return false, err
 	}
 	if n > 0 {
 		return true, nil
 	}
-	if err := o.db.Model(&model.Outbound{}).Where("server_id = ?", serverID).Count(&n).Error; err != nil {
+	if err := rdb.Model(&model.Outbound{}).Where("server_id = ?", serverID).Count(&n).Error; err != nil {
 		return false, err
 	}
 	if n > 0 {
 		return true, nil
 	}
-	if err := o.db.Model(&model.RouteRule{}).Where("server_id = ?", serverID).Count(&n).Error; err != nil {
+	if err := rdb.Model(&model.RouteRule{}).Where("server_id = ?", serverID).Count(&n).Error; err != nil {
 		return false, err
 	}
 	if n > 0 {
 		return true, nil
 	}
-	if err := o.db.Model(&model.RuleSet{}).Where("server_id = ?", serverID).Count(&n).Error; err != nil {
+	if err := rdb.Model(&model.RuleSet{}).Where("server_id = ?", serverID).Count(&n).Error; err != nil {
 		return false, err
 	}
 	return n > 0, nil

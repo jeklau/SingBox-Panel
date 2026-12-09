@@ -38,6 +38,61 @@ func proxyIdentity(user *model.User, inboundID uint) singbox.ProxyUser {
 	}
 }
 
+// proxyUsersForInboundPreloaded builds a multi-user inbound's proxy user list
+// from preloaded enabled users, templates, and batch-loaded quota usage so
+// BuildServerConfig does O(1) DB work across all inbounds of a server.
+func proxyUsersForInboundPreloaded(
+	srv *model.Server,
+	inbound *model.Inbound,
+	settings singbox.InboundSettings,
+	users []model.User,
+	templates map[uint]*model.SubscriptionTemplate,
+	quotaByUser map[uint]quotaUsage,
+	now time.Time,
+) ([]singbox.ProxyUser, []model.UserTrafficIdentity, error) {
+	if !settings.UseMultiUser(string(inbound.Type)) {
+		return nil, nil, nil
+	}
+	identities := make([]singbox.ProxyUser, 0, len(users))
+	trafficIdentities := make([]model.UserTrafficIdentity, 0, len(users))
+	for i := range users {
+		user := &users[i]
+		var tpl *model.SubscriptionTemplate
+		if user.TemplateID != nil {
+			tpl = templates[*user.TemplateID]
+		}
+		if user.Expired(now) || !userInboundGranted(user, tpl, srv, inbound) {
+			continue
+		}
+		if user.TrafficQuotaBytes > 0 {
+			if usage, ok := quotaByUser[user.ID]; ok && usage.total() >= user.TrafficQuotaBytes {
+				continue
+			}
+		}
+		identity := proxyIdentity(user, inbound.ID)
+		identity.Name = proxyTrafficName(user)
+		identities = append(identities, identity)
+		trafficIdentities = append(trafficIdentities, model.UserTrafficIdentity{
+			ServerID: inbound.ServerID, InboundID: inbound.ID, Name: identity.Name,
+			UserID: user.ID, UserKey: identity.Name,
+		})
+	}
+	if len(identities) == 0 {
+		// Several protocols interpret an omitted/empty users list as anonymous or
+		// single-credential mode. Keep one unissued credential so revoking the last
+		// real user never turns the listener into an open proxy. The Agent token is
+		// a stable server-side secret and is never exposed in subscriptions.
+		if srv.AgentToken == "" {
+			return nil, nil, fmt.Errorf("server %d has no agent token for multi-user lockout credential", inbound.ServerID)
+		}
+		lockout := proxyIdentity(&model.User{ProxyToken: "lockout:" + srv.AgentToken}, inbound.ID)
+		lockout.Name = lockoutProxyUserName
+		lockout.Username = lockout.Name
+		identities = append(identities, lockout)
+	}
+	return identities, trafficIdentities, nil
+}
+
 func proxyUsersForInbound(db *gorm.DB, inbound *model.Inbound, settings singbox.InboundSettings) ([]singbox.ProxyUser, error) {
 	if !settings.UseMultiUser(string(inbound.Type)) {
 		return nil, nil
@@ -55,49 +110,16 @@ func proxyUsersForInbound(db *gorm.DB, inbound *model.Inbound, settings singbox.
 		return nil, err
 	}
 	now := time.Now()
-	identities := make([]singbox.ProxyUser, 0, len(users))
-	trafficIdentities := make([]model.UserTrafficIdentity, 0, len(users))
-	for i := range users {
-		user := &users[i]
-		var tpl *model.SubscriptionTemplate
-		if user.TemplateID != nil {
-			tpl = templates[*user.TemplateID]
-		}
-		if user.Expired(now) || !userInboundGranted(user, tpl, &server, inbound) {
-			continue
-		}
-		// An exhausted quota revokes the credential like expiry does; it returns
-		// when the next cycle starts or the quota is raised.
-		over, err := userOverQuota(db, user, now)
-		if err != nil {
-			return nil, err
-		}
-		if over {
-			continue
-		}
-		identity := proxyIdentity(user, inbound.ID)
-		identity.Name = proxyTrafficName(user)
-		identities = append(identities, identity)
-		trafficIdentities = append(trafficIdentities, model.UserTrafficIdentity{
-			ServerID: inbound.ServerID, InboundID: inbound.ID, Name: identity.Name,
-			UserID: user.ID, UserKey: identity.Name,
-		})
+	quotaByUser, err := (*panelState)(nil).batchCycleUsage(db, users, now)
+	if err != nil {
+		return nil, err
+	}
+	identities, trafficIdentities, err := proxyUsersForInboundPreloaded(&server, inbound, settings, users, templates, quotaByUser, now)
+	if err != nil {
+		return nil, err
 	}
 	if err := rememberProxyTrafficIdentities(db, trafficIdentities); err != nil {
 		return nil, fmt.Errorf("register proxy traffic identities: %w", err)
-	}
-	if len(identities) == 0 {
-		// Several protocols interpret an omitted/empty users list as anonymous or
-		// single-credential mode. Keep one unissued credential so revoking the last
-		// real user never turns the listener into an open proxy. The Agent token is
-		// a stable server-side secret and is never exposed in subscriptions.
-		if server.AgentToken == "" {
-			return nil, fmt.Errorf("server %d has no agent token for multi-user lockout credential", inbound.ServerID)
-		}
-		lockout := proxyIdentity(&model.User{ProxyToken: "lockout:" + server.AgentToken}, inbound.ID)
-		lockout.Name = lockoutProxyUserName
-		lockout.Username = lockout.Name
-		identities = append(identities, lockout)
 	}
 	return identities, nil
 }

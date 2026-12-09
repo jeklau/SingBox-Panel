@@ -249,6 +249,16 @@ func (w *trafficWriter) recordV2(serverID uint, snapshot *protocol.TrafficSnapsh
 	return nil
 }
 
+func (w *trafficWriter) hasPending() bool {
+	if w == nil {
+		return false
+	}
+	w.mu.Lock()
+	n := len(w.pending) + len(w.pendingUsers) + len(w.pendingV2)
+	w.mu.Unlock()
+	return n > 0
+}
+
 func (w *trafficWriter) flushV2() error {
 	w.flushMu.Lock()
 	defer w.flushMu.Unlock()

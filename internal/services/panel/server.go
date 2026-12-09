@@ -422,9 +422,12 @@ func (a *App) Run(ctx context.Context) error {
 	}
 
 	rec := NewReconciler(a.db, func(serverIDs []uint) { a.refreshUserProxyAccess(serverIDs) })
+	rec.readDB = a.readDB
+	rec.state = a.state
 	go rec.Run(ctx)
 	go a.customSubscriptions.run(ctx)
 	go a.runOneDriveBackupScheduler(ctx)
+	_ = getCachedSingboxReleasesNonBlocking()
 
 	srv := newPanelHTTPServer(a.cfg.Listen, a.engine)
 	go func() {

@@ -17,6 +17,8 @@ import (
 // credential is added or removed.
 type Reconciler struct {
 	db             *gorm.DB
+	readDB         *gorm.DB
+	state          *panelState
 	interval       time.Duration
 	active         map[uint]bool
 	onAccessChange func([]uint)
@@ -26,6 +28,13 @@ type Reconciler struct {
 // NewReconciler builds a Reconciler.
 func NewReconciler(db *gorm.DB, onAccessChange func([]uint)) *Reconciler {
 	return &Reconciler{db: db, interval: 30 * time.Second, active: map[uint]bool{}, onAccessChange: onAccessChange}
+}
+
+func (r *Reconciler) rdb() *gorm.DB {
+	if r.readDB != nil {
+		return r.readDB
+	}
+	return r.db
 }
 
 // Run ticks until ctx is cancelled.
@@ -45,10 +54,11 @@ func (r *Reconciler) Run(ctx context.Context) {
 
 func (r *Reconciler) tick() {
 	now := time.Now()
+	rdb := r.rdb()
 	// Durable resets survive exhausted short retries and panel restarts. A
 	// successful Agent acknowledgement settles the captured revision.
 	var pending []uint
-	if err := r.db.Model(&model.Server{}).
+	if err := rdb.Model(&model.Server{}).
 		Where("proxy_sync_revision > proxy_sync_applied_revision").Pluck("id", &pending).Error; err != nil {
 		log.Printf("reconciler: load pending credential synchronization: %v", err)
 	} else if len(pending) > 0 && r.onAccessChange != nil {
@@ -64,8 +74,24 @@ func (r *Reconciler) tick() {
 		}
 	}
 	var users []model.User
-	if err := r.db.Find(&users).Error; err != nil {
+	if err := rdb.Find(&users).Error; err != nil {
 		return
+	}
+
+	var quotaUsers []model.User
+	for i := range users {
+		u := &users[i]
+		if u.Enabled && !u.Expired(now) && u.TrafficQuotaBytes > 0 {
+			quotaUsers = append(quotaUsers, *u)
+		}
+	}
+	var quotaByUser map[uint]quotaUsage
+	var quotaErr error
+	if len(quotaUsers) > 0 {
+		quotaByUser, quotaErr = r.state.batchCycleUsage(rdb, quotaUsers, now)
+		if quotaErr != nil {
+			log.Printf("reconciler: batch read quota usage: %v", quotaErr)
+		}
 	}
 
 	seen := make(map[uint]bool, len(users))
@@ -74,15 +100,12 @@ func (r *Reconciler) tick() {
 		active := u.Enabled && !u.Expired(now)
 		previous, known := r.active[u.ID]
 		if active && u.TrafficQuotaBytes > 0 {
-			over, err := userOverQuota(r.db, u, now)
-			switch {
-			case err != nil:
+			if quotaErr != nil {
 				// Never flip access on a failed read; keep the last known state.
-				log.Printf("reconciler: read quota usage for user %d: %v", u.ID, err)
 				if known {
 					active = previous
 				}
-			case over:
+			} else if usage, ok := quotaByUser[u.ID]; ok && usage.total() >= u.TrafficQuotaBytes {
 				active = false
 			}
 		}

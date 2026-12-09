@@ -78,18 +78,8 @@ func (a *App) outboundSourceClient(ob *model.Outbound, consumerServerID uint) (s
 	}
 }
 
-// inboundOutboundClient builds the client view of a panel-managed inbound as
-// consumed by consumerServerID. Multi-user inbounds issue the dedicated routing
-// identity; single-credential inbounds reuse their fixed credential.
-func (a *App) inboundOutboundClient(inboundID, consumerServerID uint) (singbox.ClientNode, error) {
-	var ib model.Inbound
-	if err := a.db.First(&ib, inboundID).Error; err != nil {
-		return singbox.ClientNode{}, fmt.Errorf("来源节点已被删除")
-	}
-	var srv model.Server
-	if err := a.db.First(&srv, ib.ServerID).Error; err != nil {
-		return singbox.ClientNode{}, fmt.Errorf("来源节点所属服务器已被删除")
-	}
+func inboundOutboundClientFrom(srv *model.Server, pi *parsedInbound, consumerServerID uint) (singbox.ClientNode, error) {
+	ib := &pi.row
 	if !ib.Enabled {
 		return singbox.ClientNode{}, fmt.Errorf("来源节点 %q 已停用", ib.Tag)
 	}
@@ -110,21 +100,18 @@ func (a *App) inboundOutboundClient(inboundID, consumerServerID uint) (singbox.C
 	if ib.ListenPort < 1 || ib.ListenPort > 65535 {
 		return singbox.ClientNode{}, fmt.Errorf("来源节点 %q 的监听端口无效", ib.Tag)
 	}
-
-	var st singbox.InboundSettings
-	if len(ib.Settings) > 0 {
-		if err := json.Unmarshal(ib.Settings, &st); err != nil {
-			return singbox.ClientNode{}, fmt.Errorf("读取来源节点 %q 参数失败", ib.Tag)
-		}
+	if pi.settingsErr != nil {
+		return singbox.ClientNode{}, fmt.Errorf("读取来源节点 %q 参数失败", ib.Tag)
 	}
+	st := pi.settings
 	if err := st.ValidateMultiUser(string(ib.Type)); err != nil {
 		return singbox.ClientNode{}, err
 	}
 
 	var identity singbox.ProxyUser
-	if st.UseMultiUser(string(ib.Type)) {
+	if pi.multiUser {
 		st.SingleUser = false
-		identity, err = routingOutboundIdentity(&srv, ib.ID, consumerServerID)
+		identity, err = routingOutboundIdentity(srv, ib.ID, consumerServerID)
 		if err != nil {
 			return singbox.ClientNode{}, err
 		}
@@ -143,8 +130,60 @@ func (a *App) inboundOutboundClient(inboundID, consumerServerID uint) (singbox.C
 	}, nil
 }
 
+func customNodeOutboundClientFrom(cn *parsedCustomNode) (singbox.ClientNode, error) {
+	if !cn.row.Enabled || cn.row.HiddenBySubscriptionRule {
+		return singbox.ClientNode{}, fmt.Errorf("来源外部节点 %q 已停用", cn.row.Name)
+	}
+	if !cn.valid {
+		return singbox.ClientNode{}, fmt.Errorf("来源外部节点 %q 参数无法解析", cn.row.Name)
+	}
+	return cn.parsed.clientNode(), nil
+}
+
+// inboundOutboundClient builds the client view of a panel-managed inbound as
+// consumed by consumerServerID. Multi-user inbounds issue the dedicated routing
+// identity; single-credential inbounds reuse their fixed credential.
+func (a *App) inboundOutboundClient(inboundID, consumerServerID uint) (singbox.ClientNode, error) {
+	if snap, err := a.state.getSnapshot(a.rdb()); err == nil {
+		pi := snap.inboundByID[inboundID]
+		if pi == nil {
+			return singbox.ClientNode{}, fmt.Errorf("来源节点已被删除")
+		}
+		srv := snap.serverByID[pi.row.ServerID]
+		if srv == nil {
+			return singbox.ClientNode{}, fmt.Errorf("来源节点所属服务器已被删除")
+		}
+		return inboundOutboundClientFrom(srv, pi, consumerServerID)
+	}
+	var ib model.Inbound
+	if err := a.db.First(&ib, inboundID).Error; err != nil {
+		return singbox.ClientNode{}, fmt.Errorf("来源节点已被删除")
+	}
+	var srv model.Server
+	if err := a.db.First(&srv, ib.ServerID).Error; err != nil {
+		return singbox.ClientNode{}, fmt.Errorf("来源节点所属服务器已被删除")
+	}
+	var st singbox.InboundSettings
+	var parseErr error
+	if len(ib.Settings) > 0 {
+		parseErr = json.Unmarshal(ib.Settings, &st)
+	}
+	pi := parsedInbound{
+		row:         ib,
+		settings:    st,
+		settingsErr: parseErr,
+		multiUser:   parseErr == nil && st.UseMultiUser(string(ib.Type)),
+	}
+	return inboundOutboundClientFrom(&srv, &pi, consumerServerID)
+}
+
 // customNodeOutboundClient renders an external node's client view.
 func (a *App) customNodeOutboundClient(id uint) (singbox.ClientNode, error) {
+	if snap, err := a.state.getSnapshot(a.rdb()); err == nil {
+		if cn := snap.customNodeByID[id]; cn != nil {
+			return customNodeOutboundClientFrom(cn)
+		}
+	}
 	var node model.CustomNode
 	if err := a.db.First(&node, id).Error; err != nil {
 		return singbox.ClientNode{}, fmt.Errorf("来源外部节点已被删除")
@@ -186,15 +225,17 @@ func (a *App) listOutboundSources(c *gin.Context) {
 }
 
 func (a *App) outboundSourceRows(targetServerID uint) ([]outboundSource, error) {
-	var servers []model.Server
-	if err := a.db.Preload("Inbounds", func(tx *gorm.DB) *gorm.DB { return tx.Order("id") }).Order("id").Find(&servers).Error; err != nil {
+	snap, err := a.state.getSnapshot(a.rdb())
+	if err != nil {
 		return nil, err
 	}
-	applyServerOrder(a.db, servers)
-	rows := make([]outboundSource, 0)
-	for i := range servers {
-		srv := &servers[i]
-		for _, ib := range srv.Inbounds {
+	rows := make([]outboundSource, 0, int(snap.totalInbounds)+len(snap.customNodes))
+	for i := range snap.servers {
+		srv := &snap.servers[i]
+		inbounds := snap.inboundsByServer[srv.ID]
+		for j := range inbounds {
+			pi := &inbounds[j]
+			ib := &pi.row
 			row := outboundSource{
 				Kind:  model.OutboundSourceInbound,
 				ID:    ib.ID,
@@ -205,33 +246,29 @@ func (a *App) outboundSourceRows(targetServerID uint) ([]outboundSource, error) 
 			if srv.ID == targetServerID {
 				row.Disabled = true
 				row.Reason = "不能把节点自身作为出站"
-			} else if reason := a.outboundSourceReason(model.OutboundSourceInbound, ib.ID, targetServerID); reason != "" {
+			} else if client, err := inboundOutboundClientFrom(srv, pi, targetServerID); err != nil {
 				row.Disabled = true
-				row.Reason = reason
-			} else if client, err := a.inboundOutboundClient(ib.ID, targetServerID); err == nil {
+				row.Reason = err.Error()
+			} else {
 				row.Server, row.Port = client.Server, client.ServerPort
 			}
 			rows = append(rows, row)
 		}
 	}
 
-	var customs []model.CustomNode
-	if err := a.db.Where("hidden_by_subscription_rule = ?", false).Order("sort_order, id").Find(&customs).Error; err != nil {
-		return nil, err
-	}
-	for i := range customs {
-		node := &customs[i]
+	for i := range snap.customNodes {
+		cn := &snap.customNodes[i]
 		row := outboundSource{
 			Kind:  model.OutboundSourceCustomNode,
-			ID:    node.ID,
-			Name:  node.Name,
-			Group: node.Group,
+			ID:    cn.row.ID,
+			Name:  cn.row.Name,
+			Group: cn.row.Group,
 		}
-		if reason := a.outboundSourceReason(model.OutboundSourceCustomNode, node.ID, targetServerID); reason != "" {
+		if client, err := customNodeOutboundClientFrom(cn); err != nil {
 			row.Disabled = true
-			row.Reason = reason
-			row.Type = node.Protocol
-		} else if client, err := a.customNodeOutboundClient(node.ID); err == nil {
+			row.Reason = err.Error()
+			row.Type = cn.row.Protocol
+		} else {
 			row.Type, row.Server, row.Port = client.Type, client.Server, client.ServerPort
 		}
 		rows = append(rows, row)

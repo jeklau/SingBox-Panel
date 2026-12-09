@@ -63,84 +63,55 @@ func groupedServerCounts(db *gorm.DB, modelValue any) (map[uint]int64, error) {
 
 func (a *App) adminOverview(c *gin.Context) {
 	rdb := a.rdb()
-	var users, inbounds, outbounds, rules int64
-	if err := rdb.Model(&model.User{}).Where("role = ?", model.RoleUser).Count(&users).Error; err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
-		return
-	}
-	if err := rdb.Model(&model.Inbound{}).Count(&inbounds).Error; err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
-		return
-	}
-	if err := rdb.Model(&model.Outbound{}).Count(&outbounds).Error; err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
-		return
-	}
-	if err := rdb.Model(&model.RouteRule{}).Count(&rules).Error; err != nil {
+	snap, err := a.state.getSnapshot(rdb)
+	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
 
-	var usersEnabled, usersExpiring int64
-	if err := rdb.Model(&model.User{}).Where("role = ? AND enabled = ?", model.RoleUser, true).Count(&usersEnabled).Error; err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
-		return
-	}
 	weekAhead := time.Now().Add(7 * 24 * time.Hour)
+	var userStats struct {
+		Total    int64
+		Enabled  int64
+		Expiring int64
+	}
 	if err := rdb.Model(&model.User{}).
-		Where("role = ? AND enabled = ? AND expire_at IS NOT NULL AND expire_at <= ?",
-			model.RoleUser, true, weekAhead).
-		Count(&usersExpiring).Error; err != nil {
+		Select(
+			"COUNT(*) AS total, "+
+				"COALESCE(SUM(CASE WHEN enabled = ? THEN 1 ELSE 0 END), 0) AS enabled, "+
+				"COALESCE(SUM(CASE WHEN enabled = ? AND expire_at IS NOT NULL AND expire_at <= ? THEN 1 ELSE 0 END), 0) AS expiring",
+			true, true, weekAhead,
+		).
+		Where("role = ?", model.RoleUser).
+		Scan(&userStats).Error; err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
 
-	// Per-node rows, with each node's own object counts.
-	var servers []model.Server
-	if err := rdb.Order("id").Find(&servers).Error; err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
-		return
-	}
-	applyServerOrder(rdb, servers)
-	inboundCounts, err := groupedServerCounts(rdb, &model.Inbound{})
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
-		return
-	}
-	outboundCounts, err := groupedServerCounts(rdb, &model.Outbound{})
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
-		return
-	}
-	ruleCounts, err := groupedServerCounts(rdb, &model.RouteRule{})
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
-		return
-	}
-	nodes := make([]nodeBrief, 0, len(servers))
-	for i := range servers {
-		srv := &servers[i]
-		a.hub.applyServerTelemetry(srv)
+	nodes := make([]nodeBrief, 0, len(snap.servers))
+	for i := range snap.servers {
+		srv := snap.servers[i]
+		a.hub.applyServerTelemetry(&srv)
 		nodes = append(nodes, nodeBrief{
 			ID: srv.ID, Name: srv.Name, Region: srv.Region,
 			Online:  a.hub.IsOnline(srv.ID),
 			Version: srv.SingboxVersion, Installed: srv.SingboxInstalled,
 			Load1: srv.Load1, MemUsed: srv.MemUsed, MemTotal: srv.MemTotal,
-			Inbounds: int(inboundCounts[srv.ID]), Outbounds: int(outboundCounts[srv.ID]), Rules: int(ruleCounts[srv.ID]),
+			Inbounds: int(snap.inboundCounts[srv.ID]), Outbounds: int(snap.outboundCounts[srv.ID]), Rules: int(snap.ruleCounts[srv.ID]),
 		})
 	}
 
 	memUsed, memTotal, memPct := hostMem()
 
 	c.JSON(http.StatusOK, gin.H{
-		"servers_total":   len(servers),
+		"servers_total":   len(snap.servers),
 		"servers_online":  len(a.hub.OnlineServerIDs()),
-		"users_total":     users,
-		"users_enabled":   usersEnabled,
-		"users_expiring":  usersExpiring,
-		"inbounds_total":  inbounds,
-		"outbounds_total": outbounds,
-		"rules_total":     rules,
+		"users_total":     userStats.Total,
+		"users_enabled":   userStats.Enabled,
+		"users_expiring":  userStats.Expiring,
+		"inbounds_total":  snap.totalInbounds,
+		"outbounds_total": snap.totalOutbounds,
+		"rules_total":     snap.totalRules,
 		"cpu_percent":     a.host.CPUPercent(),
 		"mem_used":        memUsed,
 		"mem_total":       memTotal,
@@ -216,16 +187,31 @@ func (a *App) latestAgentVersion() string {
 
 func (a *App) listServers(c *gin.Context) {
 	rdb := a.rdb()
+	snap, err := a.state.getSnapshot(rdb)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
 	var servers []model.Server
-	// Inbounds are preloaded so the admin UI can offer per-protocol access.
-	if err := rdb.Preload("Inbounds").Order("id").Find(&servers).Error; err != nil {
+	if err := rdb.Order("id").Find(&servers).Error; err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
 	applyServerOrder(rdb, servers)
-	releases := getLatestSingboxReleases()
+	var usersTotal int64
+	_ = rdb.Model(&model.User{}).Where("role = ?", model.RoleUser).Count(&usersTotal).Error
+	releases := getCachedSingboxReleasesNonBlocking()
 	latestAgentVersion := a.latestAgentVersion()
 	for i := range servers {
+		if pis := snap.inboundsByServer[servers[i].ID]; len(pis) > 0 {
+			ibs := make([]model.Inbound, len(pis))
+			for j := range pis {
+				ibs[j] = pis[j].row
+			}
+			servers[i].Inbounds = ibs
+		} else {
+			servers[i].Inbounds = []model.Inbound{}
+		}
 		a.hub.applyServerTelemetry(&servers[i])
 		servers[i].Online = a.hub.IsOnline(servers[i].ID)
 		if !servers[i].Online {
@@ -244,6 +230,7 @@ func (a *App) listServers(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{
 		"servers":              servers,
 		"latest_agent_version": latestAgentVersion,
+		"users_total":          usersTotal,
 	})
 }
 
@@ -302,7 +289,7 @@ func (a *App) getServer(c *gin.Context) {
 	a.hub.applyServerTelemetry(&srv)
 	srv.Online = a.hub.IsOnline(srv.ID)
 	if srv.SingboxInstalled && srv.SingboxVersion != "" {
-		releases := getLatestSingboxReleases()
+		releases := getCachedSingboxReleasesNonBlocking()
 		hasUp, latest := checkSingboxUpdate(srv.SingboxVersion, releases)
 		srv.SingboxHasUpdate = hasUp
 		srv.SingboxLatestVersion = latest

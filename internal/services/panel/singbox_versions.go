@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -19,13 +20,18 @@ type SingboxLatestReleases struct {
 	Beta   string `json:"beta"`
 }
 
-const singboxReleaseCacheTTL = time.Hour
+const (
+	singboxReleaseCacheTTL     = time.Hour
+	singboxReleaseErrorBackoff = 5 * time.Minute
+)
 
 var (
-	sbReleaseURL       = "https://api.github.com/repos/SagerNet/sing-box/releases?per_page=15"
-	sbReleaseCache     SingboxLatestReleases
-	sbReleaseCacheTime time.Time
-	sbReleaseMutex     sync.RWMutex
+	sbReleaseURL         = "https://api.github.com/repos/SagerNet/sing-box/releases?per_page=15"
+	sbReleaseCache       SingboxLatestReleases
+	sbReleaseCacheTime   time.Time
+	sbReleaseLastAttempt time.Time
+	sbReleaseMutex       sync.RWMutex
+	sbReleaseRefreshing  atomic.Bool
 )
 
 // invalidateSingboxReleaseCache clears the cached latest versions so the next
@@ -36,6 +42,31 @@ func invalidateSingboxReleaseCache() {
 	defer sbReleaseMutex.Unlock()
 	sbReleaseCache = SingboxLatestReleases{}
 	sbReleaseCacheTime = time.Time{}
+	sbReleaseLastAttempt = time.Time{}
+}
+
+// getCachedSingboxReleasesNonBlocking returns the currently cached sing-box
+// release versions immediately without ever blocking an HTTP handler on a
+// 5-second GitHub API round-trip. When the cache is stale (and outside the
+// failure backoff window), a single background goroutine refreshes it.
+func getCachedSingboxReleasesNonBlocking() SingboxLatestReleases {
+	now := time.Now()
+	sbReleaseMutex.RLock()
+	cached := sbReleaseCache
+	fresh := now.Sub(sbReleaseCacheTime) < singboxReleaseCacheTTL && (cached.Stable != "" || cached.Beta != "")
+	inBackoff := !sbReleaseLastAttempt.IsZero() && now.Sub(sbReleaseLastAttempt) < singboxReleaseErrorBackoff
+	sbReleaseMutex.RUnlock()
+
+	if !fresh && !inBackoff && sbReleaseRefreshing.CompareAndSwap(false, true) {
+		go func() {
+			defer sbReleaseRefreshing.Store(false)
+			sbReleaseMutex.Lock()
+			sbReleaseLastAttempt = time.Now()
+			sbReleaseMutex.Unlock()
+			_ = getLatestSingboxReleases()
+		}()
+	}
+	return cached
 }
 
 func getLatestSingboxReleases() SingboxLatestReleases {

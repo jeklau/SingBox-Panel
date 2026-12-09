@@ -1608,9 +1608,11 @@ func NormalizeProtocol(v string) string {
 
 func normalizeProtocol(v string) string { return NormalizeProtocol(v) }
 
+var importKeyReplacer = strings.NewReplacer("-", "", "_", "", " ", "")
+
 func normalizeImportKey(k string) string {
 	k = strings.ToLower(strings.TrimSpace(k))
-	return strings.NewReplacer("-", "", "_", "", " ", "").Replace(k)
+	return importKeyReplacer.Replace(k)
 }
 
 func lookupMapValue(m map[string]any, keys ...string) (any, bool) {

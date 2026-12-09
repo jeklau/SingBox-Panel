@@ -553,66 +553,60 @@ func (a *App) validateUserNodeIDs(u *model.User) error {
 func (a *App) listUsers(c *gin.Context) {
 	a.flushSubFetches()
 	rdb := a.rdb()
+	snap, err := a.state.getSnapshot(rdb)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
 	var users []model.User
 	if err := rdb.Order("id").Find(&users).Error; err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
-	var inbounds []model.Inbound
-	if err := rdb.Select("id", "server_id").Find(&inbounds).Error; err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
-		return
-	}
-	var nodes []model.CustomNode
-	if err := rdb.Where("hidden_by_subscription_rule = ?", false).
-		Select("id", "all_users", "user_ids", "excluded_user_ids").Find(&nodes).Error; err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
-		return
-	}
 
-	activity, err := subscriptionActivitySince(rdb, time.Now().Add(-24*time.Hour))
+	now := time.Now()
+	activity, err := subscriptionActivitySince(rdb, now.Add(-24*time.Hour))
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
-	a.flushTraffic()
-	traffic30d, err := userTrafficTotalsSince(rdb, time.Now().Add(-30*24*time.Hour))
+	if a.hub != nil && a.hub.traffic != nil && a.hub.traffic.hasPending() {
+		a.flushTraffic()
+	}
+	traffic30d, err := userTrafficTotalsSince(rdb, now.Add(-30*24*time.Hour))
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	cycleByUser, err := a.state.batchCycleUsage(rdb, users, now)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
 
-	inboundServers := make(map[uint]uint, len(inbounds))
-	serverInboundCounts := make(map[uint]int)
-	for i := range inbounds {
-		inboundServers[inbounds[i].ID] = inbounds[i].ServerID
-		serverInboundCounts[inbounds[i].ServerID]++
-	}
 	items := make([]userListItem, 0, len(users))
 	for i := range users {
 		count := 0
 		if len(users[i].InboundIDs) > 0 {
-			seen := make(map[uint]bool, len(users[i].InboundIDs))
+			seen := make(map[uint]struct{}, len(users[i].InboundIDs))
 			for _, inboundID := range users[i].InboundIDs {
-				if _, exists := inboundServers[inboundID]; exists && !seen[inboundID] {
-					seen[inboundID] = true
-					count++
+				if _, exists := snap.inboundByID[inboundID]; exists {
+					if _, dup := seen[inboundID]; !dup {
+						seen[inboundID] = struct{}{}
+						count++
+					}
 				}
 			}
 		} else {
-			seen := make(map[uint]bool, len(users[i].ServerIDs))
+			seen := make(map[uint]struct{}, len(users[i].ServerIDs))
 			for _, serverID := range users[i].ServerIDs {
-				if !seen[serverID] {
-					seen[serverID] = true
-					count += serverInboundCounts[serverID]
+				if _, dup := seen[serverID]; !dup {
+					seen[serverID] = struct{}{}
+					count += int(snap.inboundCounts[serverID])
 				}
 			}
 		}
-		for j := range nodes {
-			if nodes[j].HasUser(users[i].ID) {
-				count++
-			}
-		}
+		count += snap.customNodeCountForUser(users[i].ID)
 		recent := activity[users[i].ID]
 		usage := traffic30d[users[i].ID]
 		item := userListItem{
@@ -620,12 +614,7 @@ func (a *App) listUsers(c *gin.Context) {
 			TrafficUpload30d: usage.Upload, TrafficDownload30d: usage.Download,
 		}
 		if users[i].TrafficQuotaBytes > 0 {
-			cycle, err := userCycleUsage(rdb, &users[i], time.Now())
-			if err != nil {
-				c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
-				return
-			}
-			item.TrafficCycleUsed = cycle.total()
+			item.TrafficCycleUsed = cycleByUser[users[i].ID].total()
 		}
 		items = append(items, item)
 	}

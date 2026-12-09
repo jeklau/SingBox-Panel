@@ -71,7 +71,7 @@ func (a *App) listUserSubscriptionFetches(c *gin.Context) {
 	if !ok {
 		return
 	}
-	db := a.db.WithContext(c.Request.Context())
+	db := a.rdb().WithContext(c.Request.Context())
 	var user model.User
 	if err := db.Select("id").First(&user, userID).Error; err != nil {
 		c.JSON(http.StatusNotFound, gin.H{"error": "user not found"})

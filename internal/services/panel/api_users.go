@@ -550,30 +550,31 @@ func (a *App) validateUserNodeIDs(u *model.User) error {
 }
 
 func (a *App) listUsers(c *gin.Context) {
+	rdb := a.rdb()
 	var users []model.User
-	if err := a.db.Order("id").Find(&users).Error; err != nil {
+	if err := rdb.Order("id").Find(&users).Error; err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
 	var inbounds []model.Inbound
-	if err := a.db.Select("id", "server_id").Find(&inbounds).Error; err != nil {
+	if err := rdb.Select("id", "server_id").Find(&inbounds).Error; err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
 	var nodes []model.CustomNode
-	if err := a.db.Where("hidden_by_subscription_rule = ?", false).
+	if err := rdb.Where("hidden_by_subscription_rule = ?", false).
 		Select("id", "all_users", "user_ids", "excluded_user_ids").Find(&nodes).Error; err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
 
-	activity, err := subscriptionActivitySince(a.db, time.Now().Add(-24*time.Hour))
+	activity, err := subscriptionActivitySince(rdb, time.Now().Add(-24*time.Hour))
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
 	a.flushTraffic()
-	traffic30d, err := userTrafficTotalsSince(a.db, time.Now().Add(-30*24*time.Hour))
+	traffic30d, err := userTrafficTotalsSince(rdb, time.Now().Add(-30*24*time.Hour))
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
@@ -617,7 +618,7 @@ func (a *App) listUsers(c *gin.Context) {
 			TrafficUpload30d: usage.Upload, TrafficDownload30d: usage.Download,
 		}
 		if users[i].TrafficQuotaBytes > 0 {
-			cycle, err := userCycleUsage(a.db, &users[i], time.Now())
+			cycle, err := userCycleUsage(rdb, &users[i], time.Now())
 			if err != nil {
 				c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 				return

@@ -60,8 +60,12 @@ type DatabaseConfig struct {
 	// SkipMigrationBackup is an explicit operator override. Normal upgrades
 	// continue to create a consistent SQLite snapshot before migration.
 	SkipMigrationBackup bool `yaml:"skip_migration_backup,omitempty"`
-	// Pool settings apply to MySQL and Postgres. SQLite is always constrained
-	// to one connection to preserve deterministic transaction ordering.
+	// SQLiteSynchronous configures SQLite PRAGMA synchronous in WAL mode:
+	// "NORMAL" (default, crash-safe and ~100x faster commits) or "FULL"
+	// (fsync every commit for strict power-loss durability).
+	SQLiteSynchronous string `yaml:"sqlite_synchronous"`
+	// Pool settings apply to MySQL and Postgres. SQLite uses a dedicated single
+	// writer connection alongside a concurrent read-only pool in WAL mode.
 	MaxOpenConns    int           `yaml:"max_open_conns"`
 	MaxIdleConns    int           `yaml:"max_idle_conns"`
 	ConnMaxLifetime time.Duration `yaml:"conn_max_lifetime"`
@@ -90,12 +94,13 @@ func Default() PanelConfig {
 		WebDir:      "./web/dist",
 		Timezone:    DefaultTimezone,
 		Database: DatabaseConfig{
-			Driver:          "sqlite",
-			DSN:             "./data/singbox-panel.db",
-			MaxOpenConns:    25,
-			MaxIdleConns:    10,
-			ConnMaxLifetime: 30 * time.Minute,
-			ConnMaxIdleTime: 5 * time.Minute,
+			Driver:            "sqlite",
+			DSN:               "./data/singbox-panel.db",
+			SQLiteSynchronous: "NORMAL",
+			MaxOpenConns:      25,
+			MaxIdleConns:      10,
+			ConnMaxLifetime:   30 * time.Minute,
+			ConnMaxIdleTime:   5 * time.Minute,
 		},
 		Subscription: SubConfig{
 			PathPrefix: "/api/sub",
@@ -171,6 +176,9 @@ func applyEnv(cfg *PanelConfig) error {
 	if v := firstEnv("SINGBOX_PANEL_DB_DSN"); v != "" {
 		cfg.Database.DSN = v
 	}
+	if v := firstEnv("SINGBOX_PANEL_DB_SQLITE_SYNCHRONOUS"); v != "" {
+		cfg.Database.SQLiteSynchronous = v
+	}
 	if v := firstEnv("SINGBOX_PANEL_SKIP_MIGRATION_BACKUP"); v != "" {
 		parsed, err := strconv.ParseBool(v)
 		if err != nil {
@@ -229,6 +237,11 @@ func applyDefaults(cfg *PanelConfig) {
 	}
 	if cfg.Database.Driver == "sqlite" && cfg.Database.DSN == "" {
 		cfg.Database.DSN = "./data/singbox-panel.db"
+	}
+	if strings.TrimSpace(cfg.Database.SQLiteSynchronous) == "" {
+		cfg.Database.SQLiteSynchronous = "NORMAL"
+	} else {
+		cfg.Database.SQLiteSynchronous = strings.ToUpper(strings.TrimSpace(cfg.Database.SQLiteSynchronous))
 	}
 	if cfg.Database.MaxOpenConns == 0 {
 		cfg.Database.MaxOpenConns = 25
@@ -304,6 +317,9 @@ func (cfg PanelConfig) TrustedProxyPrefixes() ([]netip.Prefix, error) {
 // TLS terminates at the configured reverse proxy, so the panel itself still
 // listens on HTTP internally; BaseURL is the externally reachable origin.
 func (cfg PanelConfig) Validate() error {
+	if syncMode := strings.ToUpper(strings.TrimSpace(cfg.Database.SQLiteSynchronous)); syncMode != "" && syncMode != "NORMAL" && syncMode != "FULL" {
+		return fmt.Errorf("database sqlite_synchronous must be NORMAL or FULL")
+	}
 	if cfg.Database.MaxOpenConns < 0 || cfg.Database.MaxIdleConns < 0 ||
 		cfg.Database.ConnMaxLifetime < 0 || cfg.Database.ConnMaxIdleTime < 0 {
 		return fmt.Errorf("database pool settings must not be negative")

@@ -657,16 +657,20 @@ func TestDeleteCustomNodeSubscriptionDeletesManagedNodes(t *testing.T) {
 }
 
 func TestSQLiteDSNAddsPragmas(t *testing.T) {
+	const pragmas = "_pragma=busy_timeout(10000)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=temp_store(MEMORY)&_pragma=cache_size(-32000)&_pragma=mmap_size(268435456)&_pragma=wal_autocheckpoint(2000)"
 	for _, tc := range []struct {
 		input string
 		want  string
 	}{
-		{input: "panel.db", want: "panel.db?_pragma=busy_timeout(10000)&_pragma=journal_mode(WAL)"},
-		{input: "file:panel.db?cache=shared", want: "file:panel.db?cache=shared&_pragma=busy_timeout(10000)&_pragma=journal_mode(WAL)"},
-		{input: ":memory:", want: ":memory:?_pragma=busy_timeout(10000)&_pragma=journal_mode(WAL)"},
+		{input: "panel.db", want: "panel.db?" + pragmas},
+		{input: "file:panel.db?cache=shared", want: "file:panel.db?cache=shared&" + pragmas},
+		{input: ":memory:", want: ":memory:?" + pragmas},
 	} {
 		if got := sqliteDSN(tc.input); got != tc.want {
 			t.Fatalf("sqliteDSN(%q) = %q; want %q", tc.input, got, tc.want)
 		}
+	}
+	if got := sqliteDSNWithSync("panel.db", "FULL"); !strings.Contains(got, "_pragma=synchronous(FULL)") {
+		t.Fatalf("sqliteDSNWithSync(FULL) = %q", got)
 	}
 }

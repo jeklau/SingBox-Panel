@@ -358,7 +358,8 @@ func (a *App) restoreBackupReader(c *gin.Context, src io.Reader) (restartSchedul
 		return
 	}
 
-	// 2) close the live connection pool so no descriptor pins the old inode.
+	// 2) close the live connection pools so no descriptor pins the old inode.
+	a.closeReadDB()
 	if sqlDB, err := a.db.DB(); err == nil {
 		_ = sqlDB.Close()
 	}

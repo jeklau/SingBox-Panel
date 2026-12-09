@@ -22,6 +22,7 @@ import (
 type App struct {
 	cfg                 config.PanelConfig
 	db                  *gorm.DB
+	readDB              *gorm.DB
 	hub                 *Hub
 	auth                *Auth
 	orch                *Orchestrator
@@ -75,19 +76,47 @@ func (a *App) SetCommit(v string) { a.commit = normalizeCommitSHA(v) }
 // restore flow can rewrite jwt_secret when importing a backup from another host.
 func (a *App) SetConfigPath(p string) { a.cfgPath = p }
 
+// rdb returns the read-only SQLite pool when available, falling back to the
+// primary database handle for in-memory SQLite, MySQL, Postgres, or bare tests.
+func (a *App) rdb() *gorm.DB {
+	if a.readDB != nil {
+		return a.readDB
+	}
+	return a.db
+}
+
+func (a *App) closeReadDB() {
+	if a.readDB == nil {
+		return
+	}
+	if sqlDB, err := a.readDB.DB(); err == nil {
+		_ = sqlDB.Close()
+	}
+	a.readDB = nil
+}
+
 // NewApp wires the panel components and builds the router.
 func NewApp(cfg config.PanelConfig, db *gorm.DB) *App {
 	// Validate has already rejected malformed entries before NewApp runs.
 	if prefixes, err := cfg.TrustedProxyPrefixes(); err == nil && len(prefixes) > 0 {
 		configuredTrustedProxies = prefixes
 	}
+	readDB, err := openSQLiteReadPool(db)
+	if err != nil {
+		log.Printf("database: open sqlite read pool (falling back to single pool): %v", err)
+	}
+	queryDB := db
+	if readDB != nil {
+		queryDB = readDB
+	}
 	hub := NewHub(db)
 	orch := NewOrchestrator(db, hub)
 	a := &App{
 		cfg:                 cfg,
 		db:                  db,
+		readDB:              readDB,
 		hub:                 hub,
-		auth:                NewAuth(cfg.JWTSecret, db),
+		auth:                NewAuth(cfg.JWTSecret, queryDB),
 		orch:                orch,
 		host:                &hostStats{},
 		startedAt:           time.Now(),
@@ -396,6 +425,7 @@ func (a *App) Run(ctx context.Context) error {
 	err := srv.ListenAndServe()
 	// Persist buffered traffic history before the process exits.
 	a.flushTraffic()
+	a.closeReadDB()
 	if err != nil && err != http.ErrServerClosed {
 		return err
 	}

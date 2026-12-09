@@ -102,3 +102,32 @@ func TestTrustedProxiesParseAndValidate(t *testing.T) {
 		t.Fatal("invalid trusted proxy accepted")
 	}
 }
+
+func TestSQLiteSynchronousConfig(t *testing.T) {
+	cfg, err := Load("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Database.SQLiteSynchronous != "NORMAL" {
+		t.Fatalf("default SQLiteSynchronous = %q; want NORMAL", cfg.Database.SQLiteSynchronous)
+	}
+
+	t.Setenv("SINGBOX_PANEL_DB_SQLITE_SYNCHRONOUS", "full")
+	cfg, err = Load("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Database.SQLiteSynchronous != "FULL" {
+		t.Fatalf("env SQLiteSynchronous = %q; want FULL", cfg.Database.SQLiteSynchronous)
+	}
+	cfg.BaseURL = "https://panel.example.com"
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("FULL sync mode rejected: %v", err)
+	}
+
+	cfg.Database.SQLiteSynchronous = "OFF"
+	if err := cfg.Validate(); err == nil {
+		t.Fatal("unsafe SQLiteSynchronous=OFF was accepted")
+	}
+}
+

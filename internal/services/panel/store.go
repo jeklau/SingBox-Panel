@@ -5,8 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
@@ -37,7 +39,7 @@ func InitDB(cfg config.PanelConfig) (*gorm.DB, error) {
 				}
 			}
 		}
-		dial = sqlite.Open(sqliteDSN(cfg.Database.DSN))
+		dial = sqlite.Open(sqliteDSNWithSync(cfg.Database.DSN, cfg.Database.SQLiteSynchronous))
 	case "mysql":
 		dial = mysql.Open(cfg.Database.DSN)
 	case "postgres":
@@ -63,9 +65,9 @@ func InitDB(cfg config.PanelConfig) (*gorm.DB, error) {
 		return nil, fmt.Errorf("get database pool: %w", err)
 	}
 	if strings.EqualFold(cfg.Database.Driver, "sqlite") || cfg.Database.Driver == "" {
-		// Subscription reconciliation can run in parallel with HTTP writes. WAL
-		// plus a busy timeout prevents transient writer collisions, while a single
-		// pooled connection keeps SQLite transaction ordering deterministic.
+		// Keep a single pooled writer connection so SQLite write transaction
+		// ordering stays deterministic without SQLITE_BUSY writer collisions;
+		// concurrent reads are served via a separate WAL read-only pool.
 		sqlDB.SetMaxOpenConns(1)
 		sqlDB.SetMaxIdleConns(1)
 		sqlDB.SetConnMaxLifetime(0)
@@ -130,12 +132,93 @@ func (l *secureDatabaseLogger) Trace(
 	}, err)
 }
 
+func normalizeSQLiteSynchronous(mode string) string {
+	if strings.EqualFold(strings.TrimSpace(mode), "FULL") {
+		return "FULL"
+	}
+	return "NORMAL"
+}
+
 func sqliteDSN(dsn string) string {
+	return sqliteDSNWithSync(dsn, "NORMAL")
+}
+
+func sqliteDSNWithSync(dsn, synchronous string) string {
 	separator := "?"
 	if strings.Contains(dsn, "?") {
 		separator = "&"
 	}
-	return dsn + separator + "_pragma=busy_timeout(10000)&_pragma=journal_mode(WAL)"
+	syncMode := normalizeSQLiteSynchronous(synchronous)
+	return dsn + separator +
+		"_pragma=busy_timeout(10000)" +
+		"&_pragma=journal_mode(WAL)" +
+		"&_pragma=synchronous(" + syncMode + ")" +
+		"&_pragma=temp_store(MEMORY)" +
+		"&_pragma=cache_size(-32000)" +
+		"&_pragma=mmap_size(268435456)" +
+		"&_pragma=wal_autocheckpoint(2000)"
+}
+
+func sqliteReadDSN(filePath string) string {
+	u := &url.URL{
+		Scheme: "file",
+		Path:   filepath.ToSlash(filePath),
+		RawQuery: "mode=ro" +
+			"&_pragma=busy_timeout(10000)" +
+			"&_pragma=query_only(ON)" +
+			"&_pragma=temp_store(MEMORY)" +
+			"&_pragma=cache_size(-16000)" +
+			"&_pragma=mmap_size(268435456)",
+	}
+	return u.String()
+}
+
+// sqliteLiveFilePath inspects the actual open SQLite connection via
+// PRAGMA database_list. It returns "" for non-SQLite and :memory: databases.
+func sqliteLiveFilePath(db *gorm.DB) string {
+	if db == nil || db.Dialector == nil || db.Dialector.Name() != "sqlite" {
+		return ""
+	}
+	var rows []struct {
+		Seq  int    `gorm:"column:seq"`
+		Name string `gorm:"column:name"`
+		File string `gorm:"column:file"`
+	}
+	if err := db.Raw("PRAGMA database_list").Scan(&rows).Error; err != nil {
+		return ""
+	}
+	for _, r := range rows {
+		if r.Name == "main" {
+			return strings.TrimSpace(r.File)
+		}
+	}
+	return ""
+}
+
+// openSQLiteReadPool opens a concurrent WAL read-only connection pool for a
+// file-backed SQLite database so read requests never queue behind writes.
+func openSQLiteReadPool(writerDB *gorm.DB) (*gorm.DB, error) {
+	livePath := sqliteLiveFilePath(writerDB)
+	if livePath == "" {
+		return nil, nil
+	}
+	readDB, err := gorm.Open(sqlite.Open(sqliteReadDSN(livePath)), &gorm.Config{
+		Logger:         newDatabaseLogger(log.New(os.Stdout, "\r\n", log.LstdFlags), gormlogger.Warn),
+		TranslateError: true,
+	})
+	if err != nil {
+		return nil, err
+	}
+	sqlDB, err := readDB.DB()
+	if err != nil {
+		return nil, err
+	}
+	conns := max(4, runtime.NumCPU()*2)
+	sqlDB.SetMaxOpenConns(conns)
+	sqlDB.SetMaxIdleConns(conns)
+	sqlDB.SetConnMaxLifetime(0)
+	sqlDB.SetConnMaxIdleTime(0)
+	return readDB, nil
 }
 
 func seed(db *gorm.DB, cfg config.PanelConfig) error {

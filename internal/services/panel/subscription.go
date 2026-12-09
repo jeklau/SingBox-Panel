@@ -55,8 +55,9 @@ func (a *App) handleSubscription(c *gin.Context) {
 	// node secrets in plaintext — never let any intermediate cache store it.
 	c.Header("Cache-Control", "no-store")
 	token := c.Param("token")
+	rdb := a.rdb()
 	var user model.User
-	if err := a.db.Where("sub_token = ?", token).First(&user).Error; err != nil {
+	if err := rdb.Where("sub_token = ?", token).First(&user).Error; err != nil {
 		c.String(http.StatusNotFound, "not found")
 		return
 	}
@@ -73,7 +74,7 @@ func (a *App) handleSubscription(c *gin.Context) {
 	// A failed ledger read must not turn into an unlimited or empty subscription.
 	var usage *quotaUsage
 	if user.TrafficQuotaBytes > 0 {
-		u, err := userCycleUsage(a.db, &user, time.Now())
+		u, err := userCycleUsage(rdb, &user, time.Now())
 		if err != nil {
 			c.String(http.StatusServiceUnavailable, "subscription temporarily unavailable")
 			return
@@ -163,13 +164,14 @@ func (a *App) gatherNodes(user *model.User) []node {
 // responses must never turn a transient database failure into a valid-looking
 // empty subscription, which clients could cache as a node deletion.
 func (a *App) gatherNodesWithError(user *model.User) ([]node, error) {
+	rdb := a.rdb()
 	var out []node
 	// A bound, enabled template adds every node it matches to the explicit
 	// grants, so new nodes reach the user without editing their access.
 	var tpl *model.SubscriptionTemplate
 	if user.TemplateID != nil {
 		var found []model.SubscriptionTemplate
-		if err := a.db.Where("id = ?", *user.TemplateID).Limit(1).Find(&found).Error; err != nil {
+		if err := rdb.Where("id = ?", *user.TemplateID).Limit(1).Find(&found).Error; err != nil {
 			return nil, err
 		}
 		if len(found) == 1 && found[0].Enabled {
@@ -178,14 +180,14 @@ func (a *App) gatherNodesWithError(user *model.User) ([]node, error) {
 	}
 	if len(user.ServerIDs) > 0 || tpl != nil {
 		var servers []model.Server
-		serverQuery := a.db.Order("id")
+		serverQuery := rdb.Order("id")
 		if tpl == nil {
 			serverQuery = serverQuery.Where("id IN ?", user.ServerIDs)
 		}
 		if err := serverQuery.Find(&servers).Error; err != nil {
 			return nil, err
 		}
-		applyServerOrder(a.db, servers)
+		applyServerOrder(rdb, servers)
 
 		for i := range servers {
 			srv := &servers[i]
@@ -198,7 +200,7 @@ func (a *App) gatherNodesWithError(user *model.User) ([]node, error) {
 				continue
 			}
 			var inbounds []model.Inbound
-			if err := a.db.Where("server_id = ? AND enabled = ?", srv.ID, true).Order("id").Find(&inbounds).Error; err != nil {
+			if err := rdb.Where("server_id = ? AND enabled = ?", srv.ID, true).Order("id").Find(&inbounds).Error; err != nil {
 				return nil, err
 			}
 			var batch []node
@@ -250,7 +252,7 @@ func (a *App) gatherNodesWithError(user *model.User) ([]node, error) {
 	// Custom external nodes carry their own credentials (share link or the
 	// structured protocol fields), so no per-user derivation happens here.
 	var customs []model.CustomNode
-	if err := a.db.Where("enabled = ? AND hidden_by_subscription_rule = ?", true, false).Order("sort_order, id").Find(&customs).Error; err != nil {
+	if err := rdb.Where("enabled = ? AND hidden_by_subscription_rule = ?", true, false).Order("sort_order, id").Find(&customs).Error; err != nil {
 		return nil, err
 	}
 	for i := range customs {
@@ -271,7 +273,7 @@ func (a *App) gatherNodesWithError(user *model.User) ([]node, error) {
 			out = append(out, n)
 		}
 	}
-	applyUserNodeOrder(a.db, user.ID, out)
+	applyUserNodeOrder(rdb, user.ID, out)
 	return out, nil
 }
 

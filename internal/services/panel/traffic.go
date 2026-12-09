@@ -708,8 +708,9 @@ func (a *App) serverTraffic(c *gin.Context) {
 	if !ok {
 		return
 	}
+	rdb := a.rdb()
 	var server model.Server
-	if err := a.db.Select(
+	if err := rdb.Select(
 		"id", "traffic_available", "traffic_updated_at", "traffic_upload_rate", "traffic_download_rate",
 		"traffic_tcp_connections", "traffic_udp_connections",
 		"traffic_reset_day",
@@ -725,7 +726,7 @@ func (a *App) serverTraffic(c *gin.Context) {
 		return
 	}
 	a.flushTraffic()
-	records, err := queryTrafficBuckets(a.db, trafficQuery{
+	records, err := queryTrafficBuckets(rdb, trafficQuery{
 		hourly: rangeConfig.hourly, start: usageStart, end: end, step: rangeConfig.step, serverID: serverID,
 	})
 	if err != nil {
@@ -737,7 +738,7 @@ func (a *App) serverTraffic(c *gin.Context) {
 	peakUpload, peakDownload := peakRates(totalPoints)
 
 	var inbounds []model.Inbound
-	if err := a.db.Where("server_id = ?", serverID).Order("listen_port, id").Find(&inbounds).Error; err != nil {
+	if err := rdb.Where("server_id = ?", serverID).Order("listen_port, id").Find(&inbounds).Error; err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}

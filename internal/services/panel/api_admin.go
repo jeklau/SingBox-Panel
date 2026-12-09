@@ -62,31 +62,32 @@ func groupedServerCounts(db *gorm.DB, modelValue any) (map[uint]int64, error) {
 }
 
 func (a *App) adminOverview(c *gin.Context) {
+	rdb := a.rdb()
 	var users, inbounds, outbounds, rules int64
-	if err := a.db.Model(&model.User{}).Where("role = ?", model.RoleUser).Count(&users).Error; err != nil {
+	if err := rdb.Model(&model.User{}).Where("role = ?", model.RoleUser).Count(&users).Error; err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
-	if err := a.db.Model(&model.Inbound{}).Count(&inbounds).Error; err != nil {
+	if err := rdb.Model(&model.Inbound{}).Count(&inbounds).Error; err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
-	if err := a.db.Model(&model.Outbound{}).Count(&outbounds).Error; err != nil {
+	if err := rdb.Model(&model.Outbound{}).Count(&outbounds).Error; err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
-	if err := a.db.Model(&model.RouteRule{}).Count(&rules).Error; err != nil {
+	if err := rdb.Model(&model.RouteRule{}).Count(&rules).Error; err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
 
 	var usersEnabled, usersExpiring int64
-	if err := a.db.Model(&model.User{}).Where("role = ? AND enabled = ?", model.RoleUser, true).Count(&usersEnabled).Error; err != nil {
+	if err := rdb.Model(&model.User{}).Where("role = ? AND enabled = ?", model.RoleUser, true).Count(&usersEnabled).Error; err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
 	weekAhead := time.Now().Add(7 * 24 * time.Hour)
-	if err := a.db.Model(&model.User{}).
+	if err := rdb.Model(&model.User{}).
 		Where("role = ? AND enabled = ? AND expire_at IS NOT NULL AND expire_at <= ?",
 			model.RoleUser, true, weekAhead).
 		Count(&usersExpiring).Error; err != nil {
@@ -96,22 +97,22 @@ func (a *App) adminOverview(c *gin.Context) {
 
 	// Per-node rows, with each node's own object counts.
 	var servers []model.Server
-	if err := a.db.Order("id").Find(&servers).Error; err != nil {
+	if err := rdb.Order("id").Find(&servers).Error; err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
-	applyServerOrder(a.db, servers)
-	inboundCounts, err := groupedServerCounts(a.db, &model.Inbound{})
+	applyServerOrder(rdb, servers)
+	inboundCounts, err := groupedServerCounts(rdb, &model.Inbound{})
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
-	outboundCounts, err := groupedServerCounts(a.db, &model.Outbound{})
+	outboundCounts, err := groupedServerCounts(rdb, &model.Outbound{})
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
-	ruleCounts, err := groupedServerCounts(a.db, &model.RouteRule{})
+	ruleCounts, err := groupedServerCounts(rdb, &model.RouteRule{})
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
@@ -213,13 +214,14 @@ func (a *App) latestAgentVersion() string {
 }
 
 func (a *App) listServers(c *gin.Context) {
+	rdb := a.rdb()
 	var servers []model.Server
 	// Inbounds are preloaded so the admin UI can offer per-protocol access.
-	if err := a.db.Preload("Inbounds").Order("id").Find(&servers).Error; err != nil {
+	if err := rdb.Preload("Inbounds").Order("id").Find(&servers).Error; err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
-	applyServerOrder(a.db, servers)
+	applyServerOrder(rdb, servers)
 	releases := getLatestSingboxReleases()
 	latestAgentVersion := a.latestAgentVersion()
 	for i := range servers {
@@ -291,7 +293,7 @@ func (a *App) getServer(c *gin.Context) {
 		return
 	}
 	var srv model.Server
-	if err := a.db.Preload("Inbounds").First(&srv, id).Error; err != nil {
+	if err := a.rdb().Preload("Inbounds").First(&srv, id).Error; err != nil {
 		c.JSON(http.StatusNotFound, gin.H{"error": "server not found"})
 		return
 	}

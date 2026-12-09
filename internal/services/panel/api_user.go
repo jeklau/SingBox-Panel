@@ -31,8 +31,9 @@ func (a *App) subURL(token string) string {
 
 // handleMe returns the current user's profile and subscription link.
 func (a *App) handleMe(c *gin.Context) {
+	rdb := a.rdb()
 	var u model.User
-	if err := a.db.First(&u, currentUID(c)).Error; err != nil {
+	if err := rdb.First(&u, currentUID(c)).Error; err != nil {
 		c.JSON(http.StatusNotFound, gin.H{"error": "user not found"})
 		return
 	}
@@ -42,7 +43,7 @@ func (a *App) handleMe(c *gin.Context) {
 	}
 	// A user's own quota usage; omitted when no quota is set.
 	if u.TrafficQuotaBytes > 0 {
-		usage, err := userCycleUsage(a.db, &u, time.Now())
+		usage, err := userCycleUsage(rdb, &u, time.Now())
 		if err != nil {
 			c.JSON(http.StatusServiceUnavailable, gin.H{"error": "暂时无法读取流量，请稍后重试"})
 			return
@@ -54,8 +55,9 @@ func (a *App) handleMe(c *gin.Context) {
 
 // handleUserNodes lists the nodes the current user can use.
 func (a *App) handleUserNodes(c *gin.Context) {
+	rdb := a.rdb()
 	var u model.User
-	if err := a.db.First(&u, currentUID(c)).Error; err != nil {
+	if err := rdb.First(&u, currentUID(c)).Error; err != nil {
 		c.JSON(http.StatusNotFound, gin.H{"error": "user not found"})
 		return
 	}
@@ -65,7 +67,7 @@ func (a *App) handleUserNodes(c *gin.Context) {
 		return
 	}
 	if u.Role != model.RoleAdmin {
-		over, err := userOverQuota(a.db, &u, time.Now())
+		over, err := userOverQuota(rdb, &u, time.Now())
 		if err != nil {
 			c.JSON(http.StatusServiceUnavailable, gin.H{"error": "暂时无法读取节点，请稍后重试"})
 			return

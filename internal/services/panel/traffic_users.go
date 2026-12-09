@@ -282,8 +282,9 @@ func (a *App) userTraffic(c *gin.Context) {
 	if !ok {
 		return
 	}
+	rdb := a.rdb()
 	var user model.User
-	if err := a.db.Select("id").First(&user, userID).Error; err != nil {
+	if err := rdb.Select("id").First(&user, userID).Error; err != nil {
 		c.JSON(http.StatusNotFound, gin.H{"error": "user not found"})
 		return
 	}
@@ -301,13 +302,13 @@ func (a *App) userTraffic(c *gin.Context) {
 	step := rangeConfig.step
 	stepSeconds := int64(step / time.Second)
 	offset := stepOffsetSeconds(step, start)
-	bucketExpression, err := trafficBucketExpression(a.db, stepSeconds, offset)
+	bucketExpression, err := trafficBucketExpression(rdb, stepSeconds, offset)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
 	var rows []userTrafficRow
-	if err := a.db.Model(&model.TrafficUserHourly{}).
+	if err := rdb.Model(&model.TrafficUserHourly{}).
 		Select("server_id, inbound_id, "+bucketExpression+" AS bucket_index, SUM(upload) AS upload, SUM(download) AS download").
 		Where("user_id = ? AND bucket >= ? AND bucket < ?", userID, start, end).
 		Group("server_id, inbound_id, " + bucketExpression).
@@ -348,12 +349,12 @@ func (a *App) userTraffic(c *gin.Context) {
 			serverIDs = append(serverIDs, key.serverID)
 		}
 		var inboundRows []model.Inbound
-		if err := a.db.Select("id", "server_id", "tag", "type", "listen_port").Where("id IN ?", inboundIDs).Find(&inboundRows).Error; err != nil {
+		if err := rdb.Select("id", "server_id", "tag", "type", "listen_port").Where("id IN ?", inboundIDs).Find(&inboundRows).Error; err != nil {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 			return
 		}
 		var serverRows []model.Server
-		if err := a.db.Select("id", "name").Where("id IN ?", serverIDs).Find(&serverRows).Error; err != nil {
+		if err := rdb.Select("id", "name").Where("id IN ?", serverIDs).Find(&serverRows).Error; err != nil {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 			return
 		}

@@ -7,10 +7,12 @@ services:
       # Put an HTTPS reverse proxy on this host in front of the panel.
       - "${PANEL_BIND:-127.0.0.1}:${PANEL_PORT:-32334}:8080"
     environment:
+      GOMEMLIMIT: ${PANEL_GOMEMLIMIT:-768MiB}
       SINGBOX_PANEL_BASE_URL: ${PANEL_BASE_URL:?Set PANEL_BASE_URL to the public HTTPS origin}
       SINGBOX_PANEL_ADMIN_EMAIL: ${PANEL_ADMIN:?Set PANEL_ADMIN to the initial admin account}
       SINGBOX_PANEL_ADMIN_PASSWORD: ${PANEL_ADMIN_PASSWORD:-}
       SINGBOX_PANEL_TRUSTED_PROXIES: ${PANEL_TRUSTED_PROXIES:-}
+      SINGBOX_PANEL_DB_SQLITE_SYNCHRONOUS: ${PANEL_SQLITE_SYNCHRONOUS:-NORMAL}
     volumes:
       - panel-data:/app/data
     read_only: true

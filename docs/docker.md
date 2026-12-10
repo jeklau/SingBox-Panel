@@ -24,6 +24,7 @@ docker run -d \
   --stop-timeout 30 \
   --publish 127.0.0.1:32334:8080 \
   --mount type=volume,source=singbox-panel-data,target=/app/data \
+  --env GOMEMLIMIT='768MiB' \
   --env SINGBOX_PANEL_BASE_URL='https://panel.example.com' \
   --env SINGBOX_PANEL_ADMIN_EMAIL='admin' \
   --env SINGBOX_PANEL_ADMIN_PASSWORD='请替换为自己的初始密码' \
@@ -53,6 +54,8 @@ curl -fsS http://127.0.0.1:32334/api/ready
 | `--restart unless-stopped` | 容器退出后自动重启，手动停止后保持停止 |
 | `--publish 127.0.0.1:32334:8080` | 仅向宿主机反向代理开放 HTTP 端口 |
 | `--mount …target=/app/data` | 将数据库、密钥及恢复文件保存在命名卷中 |
+| `GOMEMLIMIT` | Go 运行时软内存上限（镜像与 Compose 默认 `768MiB`，适合 1C1G 主机并保留系统与 SQLite 页缓存余量，可按主机内存调大） |
+| `SINGBOX_PANEL_DB_SQLITE_SYNCHRONOUS` | SQLite WAL 落盘模式，默认 `NORMAL`（崩溃安全且高吞吐），保守场景可设为 `FULL` |
 | `SINGBOX_PANEL_BASE_URL` | 面板对外 HTTPS 地址，不带路径；用于 Agent 和订阅 |
 | `SINGBOX_PANEL_ADMIN_EMAIL` | 首次创建的管理员账号，支持用户名或邮箱格式 |
 | `SINGBOX_PANEL_ADMIN_PASSWORD` | 首次初始化密码，最多 72 字节 |
@@ -73,9 +76,11 @@ services:
     ports:
       - "127.0.0.1:32334:8080"
     environment:
+      GOMEMLIMIT: "768MiB"
       SINGBOX_PANEL_BASE_URL: "https://panel.example.com"
       SINGBOX_PANEL_ADMIN_EMAIL: "admin"
       SINGBOX_PANEL_ADMIN_PASSWORD: "请替换为自己的初始密码"
+      SINGBOX_PANEL_DB_SQLITE_SYNCHRONOUS: "NORMAL"
     volumes:
       - panel-data:/app/data
     read_only: true

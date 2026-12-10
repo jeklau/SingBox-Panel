@@ -47,7 +47,8 @@ WORKDIR /app
 COPY --from=backend /out/singbox-panel /usr/local/bin/singbox-panel
 COPY --from=agent /out/agents/ /app/agents/
 COPY --from=web /src/web/dist/ /app/web/
-ENV SINGBOX_PANEL_DEPLOYMENT=docker \
+ENV GOMEMLIMIT=768MiB \
+    SINGBOX_PANEL_DEPLOYMENT=docker \
     SINGBOX_PANEL_LISTEN=:8080 \
     SINGBOX_PANEL_WEB_DIR=/app/web \
     SINGBOX_PANEL_AGENTS_DIR=/app/agents \

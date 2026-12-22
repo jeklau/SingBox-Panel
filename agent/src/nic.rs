@@ -412,6 +412,14 @@ pub fn is_virtual_interface(name: &str) -> bool {
         "sing",
         "kube-",
         "podman",
+        "sit",
+        "ip6tnl",
+        "gre",
+        "ip_vti",
+        "ip6_vti",
+        "ip6gre",
+        "ifb",
+        "dummy",
     ];
     VIRTUAL_PREFIXES.iter().any(|p| name.starts_with(p))
 }

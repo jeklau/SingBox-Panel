@@ -25,9 +25,11 @@ import {
 import { formatDuration } from '../../../util'
 import { useAuth } from '../../../store'
 import { updateFailureMessage, updateRestartCompleted } from '../../../maintenanceUpdate'
+import { useSearchParams } from 'react-router-dom'
 import { PageHeader, Pills, Status } from '../../../ui/Page'
 import { RequestState } from '../../../components/RequestState'
 import type { PanelRelease } from '../../../api'
+import { LatencySettingsTab } from './LatencySettingsTab'
 import '../../../styles/settings-user.css'
 
 // Orders vMAJOR.MINOR.PATCH tags; unparsable tags compare equal.
@@ -39,15 +41,33 @@ function compareVersions(a: string, b: string): number {
   return 0
 }
 
-type SettingsView = 'version' | 'backup' | 'restore'
+type SettingsView = 'version' | 'backup' | 'restore' | 'latency'
 const VIEWS = [
   { key: 'version', label: '版本' },
   { key: 'backup', label: '备份' },
   { key: 'restore', label: '恢复' },
+  { key: 'latency', label: '延迟监测' },
 ]
 
+function parseSettingsView(raw: string | null): SettingsView {
+  if (raw === 'backup' || raw === 'restore' || raw === 'latency') return raw
+  return 'version'
+}
+
 export default function Settings() {
-  const [view, setView] = useState<SettingsView>('version')
+  const [searchParams, setSearchParams] = useSearchParams()
+  const [view, setViewState] = useState<SettingsView>(() => parseSettingsView(searchParams.get('tab')))
+  const [latencyReload, setLatencyReload] = useState(0)
+  const setView = (next: SettingsView) => {
+    setViewState(next)
+    const params = new URLSearchParams(searchParams)
+    if (next === 'version') params.delete('tab')
+    else params.set('tab', next)
+    setSearchParams(params, { replace: true })
+  }
+  useEffect(() => {
+    setViewState(parseSettingsView(searchParams.get('tab')))
+  }, [searchParams])
   const [info, setInfo] = useState<MaintenanceInfo | null>(null)
   const dockerDeployment = info?.deployment === 'docker'
   const [loading, setLoading] = useState(false)
@@ -726,12 +746,14 @@ export default function Settings() {
     <div className="settings-page">
       <PageHeader
         title="设置"
-        actions={<Button icon={<RotateCw />} loading={loading} onClick={refreshAll} disabled={updating}>刷新</Button>}
+        actions={<Button icon={<RotateCw />} loading={loading} onClick={() => { refreshAll(); if (view === 'latency') setLatencyReload((n) => n + 1) }} disabled={updating}>刷新</Button>}
       />
       <Pills label="设置分类" items={VIEWS} active={view} onChange={(key) => setView(key as SettingsView)} />
       <div className="settings-view">
         {view === 'version' ? versionView : view === 'backup' ? (
           <RequestState loading={cloudLoading && !cloud} hasData={!!cloud}>{backupView}</RequestState>
+        ) : view === 'latency' ? (
+          <LatencySettingsTab reloadSignal={latencyReload} />
         ) : restoreView}
       </div>
     </div>

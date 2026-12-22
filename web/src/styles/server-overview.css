@@ -1,0 +1,635 @@
+/* Server Overview Tab — monochrome Design A, thin borders, soft shadows, light/dark/mobile. */
+
+.so-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  min-width: 0;
+}
+
+/* ---------- Top 4-column Resource KPI Strip ---------- */
+.so-kpi-strip {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  border: 1px solid var(--console-border);
+  border-radius: var(--app-radius);
+  background: var(--console-container);
+  overflow: clip;
+}
+
+.so-kpi-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+  padding: 16px 20px;
+}
+
+.so-kpi-cell + .so-kpi-cell {
+  border-left: 1px solid var(--console-border);
+}
+
+.so-kpi-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12.5px;
+  color: var(--console-muted);
+}
+
+.so-kpi-sub {
+  font-size: 12px;
+  color: var(--console-faint);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.so-kpi-value {
+  font-size: 24px;
+  line-height: 1.2;
+  font-weight: 600;
+  letter-spacing: -0.5px;
+  color: var(--console-ink);
+  font-variant-numeric: tabular-nums;
+}
+
+.so-kpi-foot {
+  font-size: 12px;
+  color: var(--console-faint);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* Semantic native <progress> bar (custom styled per Modern Web Guidance) */
+.so-progress {
+  appearance: none;
+  display: block;
+  inline-size: 100%;
+  block-size: 4px;
+  border: 0 solid;
+  border-radius: 999px;
+  overflow: clip;
+  background: var(--console-border);
+  --so-bar-fill: var(--console-ink);
+}
+
+.so-progress.is-warn {
+  --so-bar-fill: var(--console-warning);
+}
+
+.so-progress.is-danger {
+  --so-bar-fill: var(--console-error);
+}
+
+.so-progress::-webkit-progress-bar {
+  background: transparent;
+}
+
+.so-progress::-webkit-progress-value {
+  background: var(--so-bar-fill);
+  border-radius: 999px;
+  transition: inline-size 260ms ease;
+}
+
+.so-progress::-moz-progress-bar {
+  background: var(--so-bar-fill);
+  border-radius: 999px;
+  transition: inline-size 260ms ease;
+}
+
+/* ---------- 2-column Card Grid ---------- */
+.so-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+  align-items: stretch;
+}
+
+.so-card {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  min-width: 0;
+  padding: 18px 20px;
+  border: 1px solid var(--console-border);
+  border-radius: var(--app-radius);
+  background: var(--console-container);
+}
+
+.so-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: 28px;
+}
+
+.so-card-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0;
+  font-size: 14.5px;
+  font-weight: 600;
+  letter-spacing: -0.2px;
+  color: var(--console-ink);
+}
+
+.so-card-info-icon {
+  display: inline-flex;
+  align-items: center;
+  color: var(--console-faint);
+  cursor: help;
+}
+
+.so-card-info-icon svg {
+  width: 14px;
+  height: 14px;
+}
+
+.so-card-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.so-icon-btn {
+  display: inline-grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--console-muted);
+  cursor: pointer;
+  transition: background-color 140ms ease, color 140ms ease;
+}
+
+.so-icon-btn svg {
+  width: 15px;
+  height: 15px;
+}
+
+.so-icon-btn:hover:not(:disabled) {
+  background: var(--console-hover);
+  color: var(--console-ink);
+}
+
+.so-icon-btn:focus-visible {
+  outline: 2px solid var(--console-focus);
+  outline-offset: 1px;
+}
+
+.so-icon-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+/* Compact range switcher (1天 7天 30天) */
+.so-range-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.so-range-btn {
+  height: 24px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--console-faint);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+  transition: background-color 140ms ease, color 140ms ease;
+}
+
+.so-range-btn:hover {
+  color: var(--console-ink);
+}
+
+.so-range-btn.is-active {
+  background: var(--console-selected);
+  color: var(--console-ink);
+  font-weight: 500;
+}
+
+.so-range-btn:focus-visible {
+  outline: 2px solid var(--console-focus);
+  outline-offset: 1px;
+}
+
+/* ---------- Inner Parameter Tiles ---------- */
+.so-tiles {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+
+.so-tile-row {
+  display: grid;
+  gap: 10px;
+  min-width: 0;
+}
+
+.so-tile-row.cols-2 {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.so-tile-row.cols-3 {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+.so-tile {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  padding: 12px 14px;
+  border-radius: 8px;
+  background: var(--console-surface);
+}
+
+.so-tile-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.so-tile-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  color: var(--console-faint);
+  white-space: nowrap;
+}
+
+.so-tile-label svg {
+  width: 13px;
+  height: 13px;
+  flex-shrink: 0;
+}
+
+.so-tile-extra {
+  font-size: 12px;
+  color: var(--console-faint);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.so-tile-val {
+  font-size: 13.5px;
+  font-weight: 500;
+  color: var(--console-ink);
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+
+.so-tile-val-lg {
+  font-size: 15px;
+  font-weight: 600;
+}
+
+.so-tile-val .so-muted {
+  color: var(--console-faint);
+  font-weight: 400;
+  font-size: 12.5px;
+}
+
+.so-tile-val.is-warn {
+  color: var(--console-warning-text);
+}
+
+.so-tile-val.is-danger {
+  color: var(--console-error-text);
+}
+
+.so-rate-pair {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 16px;
+  font-size: 13.5px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+}
+
+.so-rate-up {
+  color: var(--console-muted);
+}
+
+.so-rate-down {
+  color: var(--console-ink);
+}
+
+/* ---------- Latency Chart & Legend ---------- */
+.so-latency-legends {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.so-legend-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 24px;
+  padding: 0 8px;
+  border: 1px solid var(--console-border);
+  border-radius: 999px;
+  background: var(--console-surface);
+  color: var(--console-ink);
+  font: inherit;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+  transition: opacity 140ms ease, border-color 140ms ease;
+}
+
+.so-legend-pill:hover {
+  border-color: var(--console-border-strong);
+}
+
+.so-legend-pill.is-hidden {
+  opacity: 0.42;
+}
+
+.so-legend-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+.so-legend-ms {
+  color: var(--console-muted);
+}
+
+.so-legend-loss {
+  color: var(--console-ink);
+  font-weight: 500;
+}
+
+.so-legend-loss.is-warn {
+  color: var(--console-warning-text);
+}
+
+.so-legend-loss.is-danger {
+  color: var(--console-error-text);
+}
+
+.so-chart-box {
+  width: 100%;
+  min-width: 0;
+  position: relative;
+}
+
+.so-chart-box svg {
+  display: block;
+  width: 100%;
+  height: 196px;
+  touch-action: pan-y;
+}
+
+.so-chart-grid {
+  stroke: var(--console-border);
+  stroke-width: 1;
+}
+
+.so-chart-axis {
+  fill: var(--console-faint);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+.so-chart-line {
+  fill: none;
+  stroke-width: 1.65;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.so-chart-bar {
+  fill: var(--console-ink);
+  fill-opacity: 0.28;
+  transition: fill-opacity 120ms ease;
+}
+
+.so-chart-bar.is-active,
+.so-chart-bar:hover {
+  fill-opacity: 0.65;
+}
+
+.so-chart-bar-up {
+  fill: var(--console-ink);
+  fill-opacity: 0.52;
+}
+
+.so-chart-crosshair {
+  stroke: var(--console-border-strong);
+  stroke-width: 1;
+  stroke-dasharray: 3 3;
+}
+
+.so-chart-tooltip {
+  fill: var(--console-elevated);
+  stroke: var(--console-border);
+  filter: drop-shadow(0 4px 12px rgb(0 0 0 / 10%));
+}
+
+.so-chart-tooltip-time {
+  fill: var(--console-muted);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+.so-chart-tooltip-val {
+  fill: var(--console-ink);
+  font-size: 11.5px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+}
+
+.so-empty-box {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  min-height: 196px;
+  padding: 20px;
+  text-align: center;
+  color: var(--console-faint);
+  font-size: 13px;
+}
+
+/* ---------- Port Traffic Table inside Overview Card ---------- */
+.so-port-table-wrap {
+  width: 100%;
+  overflow-x: auto;
+}
+
+.so-port-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+
+.so-port-table th {
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--console-border);
+  text-align: left;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--console-faint);
+  white-space: nowrap;
+}
+
+.so-port-table td {
+  padding: 10px;
+  border-bottom: 1px solid var(--console-border);
+  color: var(--console-ink);
+  white-space: nowrap;
+}
+
+.so-port-table tbody tr:last-child td {
+  border-bottom: 0;
+}
+
+.so-port-table th.is-num,
+.so-port-table td.is-num {
+  text-align: right;
+}
+
+.so-port-table td.is-strong {
+  font-weight: 600;
+}
+
+/* ---------- Modals ---------- */
+.so-modal-form {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.so-modal-row {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.so-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.so-field label {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--console-ink);
+}
+
+.so-field-hint {
+  font-size: 12px;
+  color: var(--console-faint);
+}
+
+.so-quota-group {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+
+.so-quota-group > :first-child {
+  flex: 1;
+}
+
+.so-quota-group > :last-child {
+  width: 84px;
+  flex: none;
+}
+
+.so-target-list {
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--console-border);
+  border-radius: 8px;
+  overflow: hidden;
+}
+
+.so-target-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 14px;
+}
+
+.so-target-row + .so-target-row {
+  border-top: 1px solid var(--console-border);
+}
+
+.so-target-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.so-target-name {
+  font-size: 13.5px;
+  font-weight: 500;
+  color: var(--console-ink);
+}
+
+.so-target-addr {
+  font-size: 12px;
+  color: var(--console-faint);
+}
+
+/* ---------- Responsive ---------- */
+@media (max-width: 960px) {
+  .so-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (max-width: 767px) {
+  .so-kpi-strip {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .so-kpi-cell {
+    padding: 14px 16px;
+  }
+  .so-kpi-cell:nth-child(odd) {
+    border-left: 0;
+  }
+  .so-kpi-cell:nth-child(n + 3) {
+    border-top: 1px solid var(--console-border);
+  }
+  .so-kpi-value {
+    font-size: 20px;
+  }
+  .so-tile-row.cols-3 {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .so-modal-row {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

@@ -49,6 +49,12 @@ export interface Server {
   arch: string
   kernel: string
   public_ip: string
+  public_ipv6?: string
+  cpu_model?: string
+  cpu_cores?: number
+  virtualization?: string
+  network_interfaces?: string[]
+  default_interface?: string
   agent_version: string
   agent_has_update?: boolean
   agent_latest_version?: string
@@ -61,6 +67,27 @@ export interface Server {
   load1: number
   mem_used: number
   mem_total: number
+  host_metrics_available?: boolean
+  cpu_percent?: number | null
+  swap_used?: number
+  swap_total?: number
+  disk_used?: number
+  disk_total?: number
+  singbox_uptime?: number
+  nic_active_interface?: string
+  nic_rx_rate?: number
+  nic_tx_rate?: number
+  nic_cycle_rx?: number
+  nic_cycle_tx?: number
+  nic_cycle_used?: number
+  nic_cycle_start?: string | null
+  nic_cycle_next_reset?: string | null
+  nic_interface?: string
+  nic_traffic_quota?: number
+  nic_billing_mode?: NICBillingMode
+  nic_offset_cycle_start?: string | null
+  nic_offset_rx?: number
+  nic_offset_tx?: number
   final_outbound: string
   traffic_available?: boolean
   traffic_upload_rate?: number
@@ -71,6 +98,85 @@ export interface Server {
   inbounds?: Inbound[]
   created_at: string
   updated_at: string
+}
+
+export type NICBillingMode = 'both' | 'tx' | 'rx' | 'max'
+
+export interface HostMetricsSnapshot {
+  ts: number
+  cpu_percent?: number | null
+  load1: number
+  mem_used: number
+  mem_total: number
+  swap_used: number
+  swap_total: number
+  disk_used: number
+  disk_total: number
+  uptime: number
+  singbox_uptime: number
+  singbox_active: boolean
+  nic_interface?: string
+  nic_rx_rate: number
+  nic_tx_rate: number
+  network_interfaces?: string[]
+  default_interface?: string
+}
+
+export interface ServerNetworkConfigInput {
+  nic_interface?: string
+  nic_traffic_quota?: number
+  traffic_reset_day?: number
+  nic_billing_mode?: NICBillingMode
+  nic_offset_rx?: number
+  nic_offset_tx?: number
+  reset_offset?: boolean
+}
+
+export type LatencyProbeType = 'tcping' | 'icmp'
+export type LatencyRange = '1d' | '7d' | '30d'
+
+export interface LatencyTarget {
+  id: number
+  name: string
+  type: LatencyProbeType
+  host: string
+  port: number
+  interval_seconds: number
+  enabled: boolean
+  sort_order: number
+  created_at?: string
+  updated_at?: string
+}
+
+export interface LatencyPoint {
+  time: string
+  avg_ms: number | null
+  loss_rate: number
+  total: number
+  success: number
+}
+
+export interface LatencyTargetSeries {
+  id: number
+  name: string
+  type: LatencyProbeType
+  host: string
+  port: number
+  interval_seconds: number
+  enabled: boolean
+  server_enabled: boolean
+  latest_ms: number | null
+  avg_ms: number | null
+  loss_rate: number
+  points: LatencyPoint[]
+}
+
+export interface ServerLatencySeries {
+  range: LatencyRange
+  step_seconds: number
+  start: string
+  end: string
+  targets: LatencyTargetSeries[]
 }
 
 export type TrafficRange = '15m' | '30m' | '1h' | '12h' | '24h' | '7d' | '30d'

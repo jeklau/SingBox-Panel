@@ -57,8 +57,9 @@ import { DEFAULT_BUILTIN_RULE_SETS } from './builtinRuleSets'
 import { ConfigEditorModal, ImportPreviewModal, InstallSingboxModal } from './ServerDialogs'
 import { NodeFormatsExportModal } from './NodeFormatsModal'
 import { ServerOverviewCard } from './ServerOverviewCard'
-import { copyToClipboard, formatBytes } from '../../../util'
-import { Pills, Stats, Status } from '../../../ui/Page'
+import { ServerOverviewTab } from './ServerOverviewTab'
+import { copyToClipboard } from '../../../util'
+import { Pills, Status } from '../../../ui/Page'
 import '../../../styles/server-detail.css'
 import { RequestState } from '../../../components/RequestState'
 import { MODAL_MD } from '../../../ui/modal'
@@ -73,13 +74,13 @@ function ProtocolTag({ type }: { type: string }) {
   return <span className="ui-tag">{PROTOCOL_LABELS[type.trim().toLowerCase()] || type}</span>
 }
 
-const DETAIL_SECTIONS = ['inbounds', 'outbounds', 'rules', 'rulesets'] as const
+const DETAIL_SECTIONS = ['overview', 'inbounds', 'outbounds', 'rules', 'rulesets'] as const
 type DetailSection = typeof DETAIL_SECTIONS[number]
 
 export default function ServerDetail() {
   const { id, section: sectionParam } = useParams()
   const navigate = useNavigate()
-  const section: DetailSection = (DETAIL_SECTIONS as readonly string[]).includes(sectionParam || '') ? sectionParam as DetailSection : 'inbounds'
+  const section: DetailSection = (DETAIL_SECTIONS as readonly string[]).includes(sectionParam || '') ? sectionParam as DetailSection : 'overview'
   const sid = Number(id)
   const [server, setServer] = useState<Server | null>(null)
   const [pageLoading, setPageLoading] = useState(true)
@@ -761,9 +762,9 @@ export default function ServerDetail() {
   }
   const rawMode = server.config_mode === 'raw'
   const finalOutbound = server.final_outbound || 'direct'
-  const memPct = server.mem_total ? Math.round((server.mem_used / server.mem_total) * 100) : null
-  const goSection = (key: string) => navigate(key === 'inbounds' ? `/admin/servers/${sid}` : `/admin/servers/${sid}/${key}`)
+  const goSection = (key: string) => navigate(key === 'overview' ? `/admin/servers/${sid}` : `/admin/servers/${sid}/${key}`)
   const addButton: Record<DetailSection, ReactNode> = {
+    overview: null,
     inbounds: <Button type="primary" icon={<Plus />} disabled={rawMode} onClick={() => { setEditing(null); setFormOpen(true) }}>新增入站</Button>,
     outbounds: <Button type="primary" icon={<Plus />} disabled={rawMode} onClick={() => { setObEditing(null); setObOpen(true) }}>新增出站</Button>,
     rules: <Button type="primary" icon={<Plus />} disabled={rawMode} onClick={() => { setRuleEditing(null); setRuleOpen(true) }}>新增规则</Button>,
@@ -946,7 +947,23 @@ export default function ServerDetail() {
       createSignal={ruleSetCreate}
     />
   )
-  const views: Record<DetailSection, ReactNode> = { inbounds: inboundTable, outbounds: outboundTable, rules: rulesTable, rulesets: ruleSetView }
+  const overviewView = (
+    <ServerOverviewTab
+      server={server}
+      busy={busy}
+      onEditConfig={openConfigEditor}
+      onRestart={() => run('restart', () => serviceAction(sid, 'restart'), 'sing-box 已重启')}
+      onInstallSingbox={() => setInstallOpen(true)}
+      onServerUpdated={setServer}
+    />
+  )
+  const views: Record<DetailSection, ReactNode> = {
+    overview: overviewView,
+    inbounds: inboundTable,
+    outbounds: outboundTable,
+    rules: rulesTable,
+    rulesets: ruleSetView,
+  }
 
   return (
     <RequestState loading={pageLoading} error={loadError || sectionError} hasData onRetry={loadCurrentServer}>
@@ -967,13 +984,6 @@ export default function ServerDetail() {
         onExport={() => setFmtOpen(true)}
       />
 
-      <Stats items={[
-        { label: '下行速率', value: server.online && server.traffic_available ? `${formatBytes(server.traffic_download_rate ?? 0)}/s` : '—' },
-        { label: '上行速率', value: server.online && server.traffic_available ? `${formatBytes(server.traffic_upload_rate ?? 0)}/s` : '—' },
-        { label: '负载', value: server.online ? server.load1?.toFixed(2) : '—' },
-        { label: '内存', value: server.online && memPct !== null ? `${memPct}%` : '—', hint: server.online && server.mem_total ? `${formatBytes(server.mem_used)} / ${formatBytes(server.mem_total)}` : undefined },
-      ]} />
-
       {rawMode && (
         <Alert
           type="warning"
@@ -990,6 +1000,7 @@ export default function ServerDetail() {
         onChange={goSection}
         actions={addButton[section]}
         items={[
+          { key: 'overview', label: '概览' },
           { key: 'inbounds', label: '入站', count: server.inbounds?.length || 0 },
           { key: 'outbounds', label: '出站', count: outbounds.length },
           { key: 'rules', label: '路由', count: rules.length },

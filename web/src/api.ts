@@ -3,6 +3,9 @@ import type {
   Inbound,
   InboundSettings,
   InboundType,
+  LatencyProbeType,
+  LatencyRange,
+  LatencyTarget,
   Outbound,
   OutboundSettings,
   OutboundType,
@@ -13,6 +16,8 @@ import type {
   RuleSet,
   BuiltinRuleSetPreset,
   Server,
+  ServerLatencySeries,
+  ServerNetworkConfigInput,
   StatusData,
   TrafficRange,
   TrafficSeries,
@@ -171,6 +176,31 @@ export const serverStatus = (id: number, signal?: AbortSignal) =>
   http.get<{ status: StatusData }>(`/api/admin/servers/${id}/status`, { signal }).then((r) => r.data.status)
 export const getServerTraffic = (id: number, range: TrafficRange = '24h', signal?: AbortSignal) =>
   http.get<TrafficSeries>(`/api/admin/servers/${id}/traffic`, { params: { range }, signal }).then((r) => r.data)
+export const updateServerNetworkConfig = (id: number, body: ServerNetworkConfigInput) =>
+  http.put<{ server: Server }>(`/api/admin/servers/${id}/network-config`, body).then((r) => r.data.server)
+export const getServerLatency = (id: number, range: LatencyRange = '1d', signal?: AbortSignal) =>
+  http.get<ServerLatencySeries>(`/api/admin/servers/${id}/latency`, { params: { range }, signal }).then((r) => r.data)
+export const updateServerLatencyTargets = (id: number, disabledTargetIds: number[]) =>
+  http.put<{ ok: boolean }>(`/api/admin/servers/${id}/latency-targets`, { disabled_target_ids: disabledTargetIds }).then((r) => r.data)
+
+export interface LatencyTargetBody {
+  name: string
+  type: LatencyProbeType
+  host: string
+  port?: number
+  interval_seconds?: number
+  enabled?: boolean
+  sort_order?: number
+}
+export const listLatencyTargets = (signal?: AbortSignal) =>
+  http.get<{ targets: LatencyTarget[] }>('/api/admin/latency-targets', { signal }).then((r) => r.data.targets)
+export const createLatencyTarget = (body: LatencyTargetBody) =>
+  http.post<{ target: LatencyTarget }>('/api/admin/latency-targets', body).then((r) => r.data.target)
+export const updateLatencyTarget = (targetId: number, body: LatencyTargetBody) =>
+  http.put<{ target: LatencyTarget }>(`/api/admin/latency-targets/${targetId}`, body).then((r) => r.data.target)
+export const deleteLatencyTarget = (targetId: number) =>
+  http.delete<{ ok: boolean }>(`/api/admin/latency-targets/${targetId}`).then((r) => r.data)
+
 export const remoteConfig = (id: number, signal?: AbortSignal) =>
   http.get<RemoteConfig>(`/api/admin/servers/${id}/remote-config`, { signal }).then((r) => r.data)
 export const applyRawConfig = (id: number, config: string) =>

@@ -11,7 +11,7 @@ import (
 
 // liveEvent is one real-time sample delivered to SSE subscribers.
 type liveEvent struct {
-	Kind string      `json:"kind"` // "traffic" | "progress" | "log"
+	Kind string      `json:"kind"` // "traffic" | "host" | "progress" | "log"
 	TS   int64       `json:"ts"`   // unix ms
 	Data interface{} `json:"data"`
 }
@@ -38,6 +38,10 @@ type liveHub struct {
 	// so a newly connected SSE client gets immediate history instead of an empty chart.
 	recentTraffic map[uint][]liveEvent
 
+	// latestHost caches the most recent live host metrics snapshot per server so
+	// newly opened overview tabs immediately receive fresh CPU/swap/disk/NIC rates.
+	latestHost map[uint]liveEvent
+
 	// onSubscriberChange, if set, is called outside mu when a server transitions
 	// between 0 and >=1 active SSE subscribers.
 	onSubscriberChange func(serverID uint, active bool)
@@ -47,6 +51,7 @@ func newLiveHub() *liveHub {
 	return &liveHub{
 		subs:          make(map[uint][]*trafficSub),
 		recentTraffic: make(map[uint][]liveEvent),
+		latestHost:    make(map[uint]liveEvent),
 	}
 }
 
@@ -65,8 +70,16 @@ func (lh *liveHub) subscribe(serverID uint) (*trafficSub, []liveEvent) {
 	wasEmpty := len(lh.subs[serverID]) == 0
 	lh.subs[serverID] = append(lh.subs[serverID], sub)
 	recent := lh.recentTraffic[serverID]
-	backlog := make([]liveEvent, len(recent))
-	copy(backlog, recent)
+	hostEvt, hasHost := lh.latestHost[serverID]
+	extra := 0
+	if hasHost {
+		extra = 1
+	}
+	backlog := make([]liveEvent, 0, len(recent)+extra)
+	if hasHost {
+		backlog = append(backlog, hostEvt)
+	}
+	backlog = append(backlog, recent...)
 	hook := lh.onSubscriberChange
 	lh.mu.Unlock()
 	if wasEmpty && hook != nil {
@@ -95,6 +108,27 @@ func (lh *liveHub) unsubscribe(serverID uint, sub *trafficSub) {
 	if nowEmpty && hook != nil {
 		hook(serverID, false)
 	}
+}
+
+// publishHost stores the latest host metrics snapshot and broadcasts it to SSE subscribers.
+func (lh *liveHub) publishHost(serverID uint, snapshot *protocol.HostMetricsSnapshot) {
+	if snapshot == nil {
+		return
+	}
+	evt := liveEvent{
+		Kind: "host",
+		TS:   time.Now().UnixMilli(),
+		Data: snapshot,
+	}
+	lh.mu.Lock()
+	lh.latestHost[serverID] = evt
+	for _, sub := range lh.subs[serverID] {
+		select {
+		case sub.ch <- evt:
+		default:
+		}
+	}
+	lh.mu.Unlock()
 }
 
 // publishTraffic stores a traffic sample in the rolling window and broadcasts
@@ -161,6 +195,7 @@ func (lh *liveHub) publishLog(serverID uint, evt protocol.LogEvt) {
 func (lh *liveHub) clearServer(serverID uint) {
 	lh.mu.Lock()
 	delete(lh.recentTraffic, serverID)
+	delete(lh.latestHost, serverID)
 	lh.mu.Unlock()
 }
 

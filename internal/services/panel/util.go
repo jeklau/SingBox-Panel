@@ -43,6 +43,14 @@ func normalizedIPv4(raw string) (string, bool) {
 	return addr.String(), true
 }
 
+func normalizedIPv6(raw string) (string, bool) {
+	addr, err := netip.ParseAddr(strings.TrimSpace(raw))
+	if err != nil || !addr.Is6() || addr.Is4In6() || addr.Zone() != "" {
+		return "", false
+	}
+	return addr.String(), true
+}
+
 // normalizeNodeAddress accepts a host only, never a URL or host:port. IPv6 may
 // be entered with brackets for convenience but is stored without them so every
 // subscription formatter can add brackets according to its own syntax.

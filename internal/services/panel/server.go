@@ -147,6 +147,7 @@ func NewApp(cfg config.PanelConfig, db *gorm.DB) *App {
 		// result must run asynchronously so that pump can receive the response.
 		go orch.PushConfigIfManaged(serverID)
 		go a.resumeLogStream(serverID)
+		go a.pushMonitorConfig(serverID)
 	}
 	hub.AfterStatsCapabilityChange = func(serverID uint) {
 		go orch.PushConfigIfManaged(serverID)
@@ -211,6 +212,9 @@ func (a *App) routes() *gin.Engine {
 		admin.POST("/servers/:id/update-agent", a.updateAgent)
 		admin.POST("/servers/update-all-agents", a.updateAllAgents)
 		admin.GET("/servers/:id/status", a.serverStatus)
+		admin.PUT("/servers/:id/network-config", a.updateServerNetworkConfig)
+		admin.GET("/servers/:id/latency", a.serverLatency)
+		admin.PUT("/servers/:id/latency-targets", a.updateServerLatencyTargets)
 		admin.GET("/servers/:id/traffic", a.serverTraffic)
 		admin.GET("/servers/:id/traffic/live", a.handleTrafficSSE)
 		admin.GET("/servers/:id/logs", a.serverLogs)
@@ -220,6 +224,11 @@ func (a *App) routes() *gin.Engine {
 		admin.POST("/servers/:id/import-config", a.importRemoteConfig)
 		admin.POST("/servers/:id/config-mode", a.setConfigMode)
 		admin.GET("/servers/:id/node-formats", a.serverNodeFormats)
+
+		admin.GET("/latency-targets", a.listLatencyTargets)
+		admin.POST("/latency-targets", a.createLatencyTarget)
+		admin.PUT("/latency-targets/:targetID", a.updateLatencyTarget)
+		admin.DELETE("/latency-targets/:targetID", a.deleteLatencyTarget)
 
 		admin.GET("/servers/:id/inbounds", a.listInbounds)
 		admin.POST("/servers/:id/inbounds", a.createInbound)
@@ -427,6 +436,7 @@ func (a *App) Run(ctx context.Context) error {
 	go rec.Run(ctx)
 	go a.customSubscriptions.run(ctx)
 	go a.runOneDriveBackupScheduler(ctx)
+	go a.runLatencyPruner(ctx)
 	_ = getCachedSingboxReleasesNonBlocking()
 
 	srv := newPanelHTTPServer(a.cfg.Listen, a.engine)

@@ -165,6 +165,12 @@ type Server struct {
 	Arch                 string     `gorm:"size:32" json:"arch"`
 	Kernel               string     `gorm:"size:64" json:"kernel"`
 	PublicIP             string     `gorm:"size:64" json:"public_ip"`
+	PublicIPv6           string     `gorm:"size:64" json:"public_ipv6"`
+	CPUModel             string     `gorm:"size:128" json:"cpu_model"`
+	CPUCores             int        `gorm:"not null;default:0" json:"cpu_cores"`
+	Virtualization       string     `gorm:"size:32" json:"virtualization"`
+	NetworkInterfaces    []string   `gorm:"serializer:json;type:text" json:"network_interfaces,omitempty"`
+	DefaultInterface     string     `gorm:"size:64" json:"default_interface"`
 	AgentVersion         string     `gorm:"size:64" json:"agent_version"`
 	AgentHasUpdate       bool       `gorm:"-" json:"agent_has_update,omitempty"`
 	AgentLatestVersion   string     `gorm:"-" json:"agent_latest_version,omitempty"`
@@ -177,6 +183,32 @@ type Server struct {
 	Load1                float64    `json:"load1"`
 	MemUsed              uint64     `json:"mem_used"`
 	MemTotal             uint64     `json:"mem_total"`
+
+	// Ephemeral extended host telemetry overlaid from in-memory liveTelemetryStore.
+	HostMetricsAvailable bool       `gorm:"-" json:"host_metrics_available"`
+	CPUPercent           *float64   `gorm:"-" json:"cpu_percent,omitempty"`
+	SwapUsed             uint64     `gorm:"-" json:"swap_used"`
+	SwapTotal            uint64     `gorm:"-" json:"swap_total"`
+	DiskUsed             uint64     `gorm:"-" json:"disk_used"`
+	DiskTotal            uint64     `gorm:"-" json:"disk_total"`
+	SingboxUptime        int64      `gorm:"-" json:"singbox_uptime"`
+	NICActiveInterface   string     `gorm:"-" json:"nic_active_interface,omitempty"`
+	NICRxRate            uint64     `gorm:"-" json:"nic_rx_rate"`
+	NICTxRate            uint64     `gorm:"-" json:"nic_tx_rate"`
+	NICCycleRx           uint64     `gorm:"-" json:"nic_cycle_rx"`
+	NICCycleTx           uint64     `gorm:"-" json:"nic_cycle_tx"`
+	NICCycleUsed         uint64     `gorm:"-" json:"nic_cycle_used"`
+	NICCycleStart        *time.Time `gorm:"-" json:"nic_cycle_start,omitempty"`
+	NICCycleNextReset    *time.Time `gorm:"-" json:"nic_cycle_next_reset,omitempty"`
+
+	// Host NIC billing configuration (separate from sing-box proxy traffic).
+	// NICInterface == "" means auto-detect the host default route interface.
+	NICInterface        string     `gorm:"size:64;not null;default:''" json:"nic_interface"`
+	NICTrafficQuota     uint64     `gorm:"not null;default:0" json:"nic_traffic_quota"`
+	NICBillingMode      string     `gorm:"size:16;not null;default:'both'" json:"nic_billing_mode"`
+	NICOffsetCycleStart *time.Time `json:"nic_offset_cycle_start,omitempty"`
+	NICOffsetRx         uint64     `gorm:"not null;default:0" json:"nic_offset_rx"`
+	NICOffsetTx         uint64     `gorm:"not null;default:0" json:"nic_offset_tx"`
 
 	// Traffic counters are accumulated from the Agent's loopback Clash API.
 	TrafficAvailable      bool       `gorm:"index" json:"traffic_available"`
@@ -511,12 +543,75 @@ type CustomNodeSubscription struct {
 	UpdatedAt             time.Time              `json:"updated_at"`
 }
 
+// ServerNICHourly stores host network interface byte deltas in UTC hourly buckets
+// for VPS monthly traffic quota tracking (separate from sing-box proxy traffic).
+type ServerNICHourly struct {
+	ID         uint      `gorm:"primaryKey" json:"id"`
+	ServerID   uint      `gorm:"not null;uniqueIndex:idx_server_nic_hourly_key,priority:1" json:"server_id"`
+	Interface  string    `gorm:"size:64;not null;uniqueIndex:idx_server_nic_hourly_key,priority:2" json:"interface"`
+	BucketHour time.Time `gorm:"not null;uniqueIndex:idx_server_nic_hourly_key,priority:3" json:"bucket_hour"`
+	RxBytes    uint64    `gorm:"not null;default:0" json:"rx_bytes"`
+	TxBytes    uint64    `gorm:"not null;default:0" json:"tx_bytes"`
+}
+
+// ServerNICReportCursor deduplicates acknowledged host NIC traffic batches per agent session.
+type ServerNICReportCursor struct {
+	ServerID     uint      `gorm:"primaryKey;autoIncrement:false"`
+	Session      string    `gorm:"size:64;not null"`
+	LastSequence uint64    `gorm:"not null;default:0"`
+	UpdatedAt    time.Time
+}
+
+// LatencyTarget is a global probe target monitored by all online servers (unless overridden).
+type LatencyTarget struct {
+	ID              uint      `gorm:"primaryKey" json:"id"`
+	Name            string    `gorm:"size:64;not null" json:"name"`
+	Type            string    `gorm:"size:16;not null;default:'tcping'" json:"type"` // "tcping" | "icmp"
+	Host            string    `gorm:"size:255;not null" json:"host"`
+	Port            int       `gorm:"not null;default:0" json:"port"`
+	IntervalSeconds int       `gorm:"not null;default:60" json:"interval_seconds"`
+	Enabled         bool      `gorm:"not null" json:"enabled"`
+	SortOrder       int       `gorm:"not null;default:0" json:"sort_order"`
+	CreatedAt       time.Time `json:"created_at"`
+	UpdatedAt       time.Time `json:"updated_at"`
+}
+
+// ServerLatencyTargetOverride records per-server enable/disable overrides for global latency targets.
+type ServerLatencyTargetOverride struct {
+	ServerID uint `gorm:"primaryKey;autoIncrement:false" json:"server_id"`
+	TargetID uint `gorm:"primaryKey;autoIncrement:false" json:"target_id"`
+	Enabled  bool `gorm:"not null;default:false" json:"enabled"`
+}
+
+// LatencySample stores raw probe results (retained for 48 hours for 1-day high-res charts).
+type LatencySample struct {
+	ID        uint      `gorm:"primaryKey"`
+	ServerID  uint      `gorm:"not null;index:idx_latency_sample_query,priority:1"`
+	TargetID  uint      `gorm:"not null;index:idx_latency_sample_query,priority:2"`
+	SampledAt time.Time `gorm:"not null;index:idx_latency_sample_query,priority:3;index:idx_latency_sample_time"`
+	LatencyMS float64   `gorm:"not null;default:0"`
+	OK        bool      `gorm:"not null;default:false"`
+}
+
+// LatencyHourly stores rolled-up hourly latency & packet-loss aggregates (retained for 35 days).
+type LatencyHourly struct {
+	ServerID     uint      `gorm:"primaryKey;autoIncrement:false"`
+	TargetID     uint      `gorm:"primaryKey;autoIncrement:false"`
+	BucketHour   time.Time `gorm:"primaryKey;autoIncrement:false;index:idx_latency_hourly_time"`
+	TotalCount   int       `gorm:"not null;default:0"`
+	SuccessCount int       `gorm:"not null;default:0"`
+	LatencySumMS float64   `gorm:"not null;default:0"`
+	MinMS        float64   `gorm:"not null;default:0"`
+	MaxMS        float64   `gorm:"not null;default:0"`
+}
+
 // AllModels lists every entity for AutoMigrate.
 func AllModels() []any {
 	return []any{
 		&User{}, &UserNodeOrder{}, &Server{}, &Inbound{}, &Outbound{}, &RouteRule{}, &RuleSet{}, &Setting{}, &TrafficRecord{},
 		&CustomNodeSubscription{}, &CustomNode{}, &TrafficHourly{}, &SubscriptionFetch{}, &TrafficUserHourly{}, &UserTrafficIdentity{}, &TrafficReportCursor{}, &InboundTrafficIdentity{},
 		&SubscriptionTemplate{},
+		&ServerNICHourly{}, &ServerNICReportCursor{}, &LatencyTarget{}, &ServerLatencyTargetOverride{}, &LatencySample{}, &LatencyHourly{},
 	}
 }
 

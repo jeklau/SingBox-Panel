@@ -405,6 +405,21 @@ var applicationMigrations = []schemaMigration{
 		name:    "per-node clash preset groups",
 		up:      func(tx *gorm.DB) error { return tx.AutoMigrate(&model.Inbound{}, &model.CustomNode{}) },
 	},
+	{
+		version: 36,
+		name:    "server overview host metrics, nic traffic, and latency monitoring",
+		up: func(tx *gorm.DB) error {
+			return tx.AutoMigrate(
+				&model.Server{},
+				&model.ServerNICHourly{},
+				&model.ServerNICReportCursor{},
+				&model.LatencyTarget{},
+				&model.ServerLatencyTargetOverride{},
+				&model.LatencySample{},
+				&model.LatencyHourly{},
+			)
+		},
+	},
 }
 
 // migrationReplaySafe records whether an interrupted attempt of each migration
@@ -459,6 +474,7 @@ var migrationReplaySafe = map[uint]bool{
 	33: true,  // AutoMigrate adds the template table and a nullable users.template_id
 	34: true,  // AutoMigrate adds defaulted quota columns to users
 	35: true,  // AutoMigrate adds preset group columns to inbounds and custom nodes
+	36: true,  // AutoMigrate adds server host/NIC columns and NIC/latency tables
 }
 
 // runSchemaMigrations applies every pending migration in order. If any

@@ -130,6 +130,31 @@ func (h *Hub) renewLiveMetrics(serverID uint) {
 	h.sendLiveMetrics(serverID, true, 90)
 }
 
+func (h *Hub) sendMonitorConfig(serverID uint, cfg protocol.MonitorConfigCmd) {
+	if h == nil {
+		return
+	}
+	ac := h.connection(serverID)
+	if ac == nil {
+		return
+	}
+	ac.mu.Lock()
+	supported := ac.capabilities["monitor_config"]
+	ac.mu.Unlock()
+	if !supported {
+		return
+	}
+	env, err := protocol.NewEnvelope(protocol.CmdSetMonitorConfig, "", cfg)
+	if err != nil {
+		return
+	}
+	select {
+	case ac.send <- env:
+	case <-ac.done:
+	default:
+	}
+}
+
 // agentConn is one live agent WebSocket connection.
 type agentConn struct {
 	serverID uint
@@ -478,6 +503,41 @@ func (h *Hub) handleEvent(ac *agentConn, env protocol.Envelope) {
 				h.live.publishTraffic(serverID, &live)
 			}
 		}
+	case protocol.EvtHostMetrics:
+		var e protocol.HostMetricsEvt
+		if env.Decode(&e) == nil && e.Host != nil {
+			now := time.Now()
+			h.telemetry.setHostMetrics(serverID, now, e.Host)
+			h.live.publishHost(serverID, e.Host)
+		}
+	case protocol.EvtNICTraffic:
+		var e protocol.NICTrafficEvt
+		if env.Decode(&e) == nil && e.Report != nil {
+			session, seq := e.Report.Session, e.Report.Sequence
+			onAck := func() {
+				if !h.isCurrentConnection(serverID, ac) {
+					return
+				}
+				ack, err := protocol.NewEnvelope(protocol.EvtNICTrafficAck, "", protocol.NICTrafficAck{Session: session, Sequence: seq})
+				if err == nil {
+					select {
+					case ac.send <- ack:
+					case <-ac.done:
+					default:
+					}
+				}
+			}
+			if err := recordNICReport(h.db, serverID, e.Report, onAck); err != nil {
+				log.Printf("nic traffic: record server %d: %v", serverID, err)
+			}
+		}
+	case protocol.EvtLatency:
+		var e protocol.LatencyReportEvt
+		if env.Decode(&e) == nil && len(e.Samples) > 0 {
+			if err := recordLatencySamples(h.db, serverID, e.Samples); err != nil {
+				log.Printf("latency: record server %d: %v", serverID, err)
+			}
+		}
 	case protocol.EvtProgress:
 		var e protocol.ProgressEvt
 		if env.Decode(&e) == nil {
@@ -526,6 +586,26 @@ func (h *Hub) onRegister(ac *agentConn, e protocol.RegisterEvt) {
 	if hasValidIP {
 		updates["public_ip"] = newIP
 	}
+	if ipv6, ok := normalizedIPv6(e.PublicIPv6); ok {
+		updates["public_ipv6"] = ipv6
+	}
+	if e.CPUModel != "" {
+		updates["cpu_model"] = trimRunes(e.CPUModel, 128)
+	}
+	if e.CPUCores > 0 {
+		updates["cpu_cores"] = e.CPUCores
+	}
+	if e.Virtualization != "" {
+		updates["virtualization"] = trimRunes(e.Virtualization, 32)
+	}
+	if len(e.NetworkInterfaces) > 0 {
+		if raw, err := json.Marshal(e.NetworkInterfaces); err == nil {
+			updates["network_interfaces"] = string(raw)
+		}
+	}
+	if e.DefaultInterface != "" && validNICInterfaceName(e.DefaultInterface) {
+		updates["default_interface"] = e.DefaultInterface
+	}
 
 	// Only invalidate ControlPlaneSnapshot if fields that affect routing,
 	// subscription addresses, or sing-box stats capabilities changed.
@@ -563,6 +643,9 @@ func (h *Hub) onHeartbeat(ac *agentConn, e protocol.HeartbeatEvt) {
 	serverID := ac.serverID
 	now := time.Now()
 	prevVersion, hadVersion := h.telemetry.setHeartbeat(serverID, now, e)
+	if e.Host != nil {
+		h.live.publishHost(serverID, e.Host)
+	}
 
 	capabilityChanged := false
 	if e.SingboxVersion != "" {

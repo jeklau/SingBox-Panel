@@ -288,6 +288,12 @@ func (a *App) getServer(c *gin.Context) {
 	}
 	a.hub.applyServerTelemetry(&srv)
 	srv.Online = a.hub.IsOnline(srv.ID)
+	applyServerNICCycle(a.rdb(), &srv, time.Now().UTC())
+	latestAgentVersion := a.latestAgentVersion()
+	if agentHasUpdate(srv.AgentVersion, latestAgentVersion) {
+		srv.AgentHasUpdate = true
+		srv.AgentLatestVersion = latestAgentVersion
+	}
 	if srv.SingboxInstalled && srv.SingboxVersion != "" {
 		releases := getCachedSingboxReleasesNonBlocking()
 		hasUp, latest := checkSingboxUpdate(srv.SingboxVersion, releases)
@@ -404,7 +410,10 @@ func (a *App) deleteServer(c *gin.Context) {
 	if a.hub != nil && a.hub.traffic != nil {
 		a.hub.traffic.dropServer(id)
 	}
-	for _, row := range []any{&model.TrafficRecord{}, &model.TrafficHourly{}, &model.TrafficUserHourly{}, &model.TrafficReportCursor{}} {
+	for _, row := range []any{
+		&model.TrafficRecord{}, &model.TrafficHourly{}, &model.TrafficUserHourly{}, &model.TrafficReportCursor{},
+		&model.ServerNICHourly{}, &model.ServerNICReportCursor{}, &model.ServerLatencyTargetOverride{}, &model.LatencySample{}, &model.LatencyHourly{},
+	} {
 		if err := tx.Where("server_id = ?", id).Delete(row).Error; err != nil {
 			tx.Rollback()
 			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
@@ -778,7 +787,12 @@ func (h *Hub) persistServerStatus(connection *agentConn, status protocol.StatusD
 	if !h.isCurrentConnection(connection.serverID, connection) {
 		return
 	}
+	now := time.Now()
 	persistServerStatus(h.db, connection.serverID, status)
+	if status.Host != nil {
+		h.telemetry.setHostMetrics(connection.serverID, now, status.Host)
+		h.live.publishHost(connection.serverID, status.Host)
+	}
 }
 
 // persistServerStatus stores a status snapshot explicitly requested by the
@@ -808,6 +822,26 @@ func persistServerStatus(db *gorm.DB, serverID uint, status protocol.StatusData)
 	}
 	if ip, ok := normalizedIPv4(status.PublicIP); ok {
 		updates["public_ip"] = ip
+	}
+	if ipv6, ok := normalizedIPv6(status.PublicIPv6); ok {
+		updates["public_ipv6"] = ipv6
+	}
+	if status.CPUModel != "" {
+		updates["cpu_model"] = trimRunes(status.CPUModel, 128)
+	}
+	if status.CPUCores > 0 {
+		updates["cpu_cores"] = status.CPUCores
+	}
+	if status.Virtualization != "" {
+		updates["virtualization"] = trimRunes(status.Virtualization, 32)
+	}
+	if len(status.NetworkInterfaces) > 0 {
+		if raw, err := json.Marshal(status.NetworkInterfaces); err == nil {
+			updates["network_interfaces"] = string(raw)
+		}
+	}
+	if status.DefaultInterface != "" && validNICInterfaceName(status.DefaultInterface) {
+		updates["default_interface"] = status.DefaultInterface
 	}
 	db.Model(&model.Server{}).Where("id = ?", serverID).Updates(updates)
 }

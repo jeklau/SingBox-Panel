@@ -11,7 +11,7 @@ import (
 // serverTelemetry holds ephemeral runtime metrics reported by a connected
 // Agent. These values have no durability requirement across panel restarts
 // (which reset every server offline anyway), so keeping them in memory avoids
-// high-frequency SQLite writes on every heartbeat and 3-second traffic tick.
+// high-frequency SQLite writes on every heartbeat and 3-second live tick.
 type serverTelemetry struct {
 	hasHost       bool
 	lastSeen      time.Time
@@ -20,6 +20,20 @@ type serverTelemetry struct {
 	memTotal      uint64
 	uptime        int64
 	singboxActive bool
+
+	hasHostV2          bool
+	hasCPUPercent      bool
+	cpuPercent         float64
+	swapUsed           uint64
+	swapTotal          uint64
+	diskUsed           uint64
+	diskTotal          uint64
+	singboxUptime      int64
+	nicActiveInterface string
+	nicRxRate          uint64
+	nicTxRate          uint64
+	networkInterfaces  []string
+	defaultInterface   string
 
 	hasSingboxVersion bool
 	singboxVersion    string
@@ -73,12 +87,58 @@ func (s *liveTelemetryStore) setHeartbeat(serverID uint, now time.Time, evt prot
 	e.memTotal = evt.MemTotal
 	e.uptime = evt.Uptime
 	e.singboxActive = evt.SingboxActive
+	if evt.Host != nil {
+		applyHostSnapshotLocked(e, evt.Host)
+	}
 	prevVersion, hadVersion = e.singboxVersion, e.hasSingboxVersion
 	if evt.SingboxVersion != "" {
 		e.hasSingboxVersion = true
 		e.singboxVersion = evt.SingboxVersion
 	}
 	return prevVersion, hadVersion
+}
+
+func (s *liveTelemetryStore) setHostMetrics(serverID uint, now time.Time, snap *protocol.HostMetricsSnapshot) {
+	if snap == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	e := s.getOrCreateLocked(serverID)
+	e.hasHost = true
+	e.lastSeen = now
+	e.load1 = snap.Load1
+	e.memUsed = snap.MemUsed
+	e.memTotal = snap.MemTotal
+	e.uptime = snap.Uptime
+	e.singboxActive = snap.SingboxActive
+	applyHostSnapshotLocked(e, snap)
+}
+
+func applyHostSnapshotLocked(e *serverTelemetry, snap *protocol.HostMetricsSnapshot) {
+	e.hasHostV2 = true
+	if snap.CPUPercent != nil {
+		e.hasCPUPercent = true
+		e.cpuPercent = *snap.CPUPercent
+	}
+	e.swapUsed = snap.SwapUsed
+	e.swapTotal = snap.SwapTotal
+	e.diskUsed = snap.DiskUsed
+	e.diskTotal = snap.DiskTotal
+	e.singboxUptime = snap.SingboxUptime
+	if snap.NICInterface != "" {
+		e.nicActiveInterface = snap.NICInterface
+	}
+	e.nicRxRate = snap.NICRxRate
+	e.nicTxRate = snap.NICTxRate
+	if len(snap.NetworkInterfaces) > 0 {
+		cp := make([]string, len(snap.NetworkInterfaces))
+		copy(cp, snap.NetworkInterfaces)
+		e.networkInterfaces = cp
+	}
+	if snap.DefaultInterface != "" {
+		e.defaultInterface = snap.DefaultInterface
+	}
 }
 
 func (s *liveTelemetryStore) setSingboxVersion(serverID uint, version string) {
@@ -94,6 +154,7 @@ func (s *liveTelemetryStore) setSingboxUninstalled(serverID uint) {
 	defer s.mu.Unlock()
 	if e := s.entries[serverID]; e != nil {
 		e.singboxActive = false
+		e.singboxUptime = 0
 		e.hasSingboxVersion = true
 		e.singboxVersion = ""
 	}
@@ -134,6 +195,9 @@ func (s *liveTelemetryStore) markOffline(serverID uint, now time.Time) {
 	e.trafficDownloadRate = 0
 	e.trafficTCPConnections = 0
 	e.trafficUDPConnections = 0
+	e.nicRxRate = 0
+	e.nicTxRate = 0
+	e.singboxUptime = 0
 }
 
 func (s *liveTelemetryStore) delete(serverID uint) {
@@ -154,6 +218,11 @@ func (s *liveTelemetryStore) overlay(srv *model.Server) {
 		return
 	}
 	snap := *e
+	var ifaces []string
+	if len(e.networkInterfaces) > 0 {
+		ifaces = make([]string, len(e.networkInterfaces))
+		copy(ifaces, e.networkInterfaces)
+	}
 	s.mu.RUnlock()
 
 	if !snap.lastSeen.IsZero() && (srv.LastSeen == nil || snap.lastSeen.After(*srv.LastSeen)) {
@@ -166,6 +235,29 @@ func (s *liveTelemetryStore) overlay(srv *model.Server) {
 		srv.MemTotal = snap.memTotal
 		srv.Uptime = snap.uptime
 		srv.SingboxActive = snap.singboxActive
+	}
+	if snap.hasHostV2 {
+		srv.HostMetricsAvailable = true
+		if snap.hasCPUPercent {
+			v := snap.cpuPercent
+			srv.CPUPercent = &v
+		}
+		srv.SwapUsed = snap.swapUsed
+		srv.SwapTotal = snap.swapTotal
+		srv.DiskUsed = snap.diskUsed
+		srv.DiskTotal = snap.diskTotal
+		srv.SingboxUptime = snap.singboxUptime
+		if snap.nicActiveInterface != "" {
+			srv.NICActiveInterface = snap.nicActiveInterface
+		}
+		srv.NICRxRate = snap.nicRxRate
+		srv.NICTxRate = snap.nicTxRate
+		if len(ifaces) > 0 {
+			srv.NetworkInterfaces = ifaces
+		}
+		if snap.defaultInterface != "" {
+			srv.DefaultInterface = snap.defaultInterface
+		}
 	}
 	if snap.hasTraffic {
 		srv.TrafficAvailable = snap.trafficAvailable

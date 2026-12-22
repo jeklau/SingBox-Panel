@@ -14,16 +14,19 @@ use crate::client::Client;
 use crate::config_read::read_config;
 use crate::install::{detect_version, install_singbox};
 use crate::logs::LogStreamer;
+use crate::nic::{discover_interfaces, NicSampler};
 use crate::paths::{CONFIG_FILE, SINGBOX_BINARY};
+use crate::probe::LatencyProber;
 use crate::protocol::{
     ApplyConfigCmd, CommandResultEvt, ConfigData, Envelope, GetLogsCmd, HeartbeatEvt,
-    InstallSingboxCmd, LogEvt, LogsData, MessageType, ProgressEvt, RegisterEvt, ServiceActionCmd,
-    StatusData, StreamLogsCmd, TestOutboundCmd, TrafficEvt,
+    HostMetricsEvt, HostMetricsSnapshot, InstallSingboxCmd, LogEvt, LogsData, MessageType,
+    NicTrafficEvt, ProgressEvt, RegisterEvt, ServiceActionCmd, StatusData, StreamLogsCmd,
+    TestOutboundCmd, TrafficEvt,
 };
 use crate::self_uninstall::schedule_self_uninstall;
 use crate::self_update::{mark_agent_ready, self_update};
 use crate::service::{service_action, service_active, service_enabled};
-use crate::sysinfo::{collect_sys_info, detect_public_ipv4};
+use crate::sysinfo::{collect_sys_info, detect_public_ipv4, detect_public_ipv6};
 use crate::test_outbound::test_outbound;
 use crate::traffic::{StatsStream, TrafficSampler};
 use crate::uninstall_singbox::uninstall_singbox;
@@ -129,12 +132,41 @@ fn current_config_sha256() -> String {
     }
 }
 
-/// Starts the agent: traffic loops, WS client, command dispatch until shutdown.
+fn build_host_metrics_snapshot(
+    si: &crate::sysinfo::SysInfo,
+    nic: &crate::nic::NicLiveSnapshot,
+    singbox_active: bool,
+) -> HostMetricsSnapshot {
+    HostMetricsSnapshot {
+        ts: chrono::Utc::now().timestamp(),
+        cpu_percent: si.cpu_percent,
+        load1: si.load1,
+        mem_used: si.mem_used,
+        mem_total: si.mem_total,
+        swap_used: si.swap_used,
+        swap_total: si.swap_total,
+        disk_used: si.disk_used,
+        disk_total: si.disk_total,
+        uptime: si.uptime,
+        singbox_uptime: if singbox_active { si.singbox_uptime } else { 0 },
+        singbox_active,
+        nic_interface: nic.active_interface.clone(),
+        nic_rx_rate: nic.rx_rate,
+        nic_tx_rate: nic.tx_rate,
+        network_interfaces: nic.interfaces.clone(),
+        default_interface: nic.default_interface.clone(),
+    }
+}
+
+/// Starts the agent: traffic loops, NIC sampler, latency prober, WS client, command dispatch until shutdown.
 pub async fn run(cfg: Config, shutdown: tokio::sync::watch::Receiver<bool>) {
     let client = Client::new(&cfg.panel_url, &cfg.token, cfg.insecure);
     let traffic = Arc::new(TrafficSampler::new());
+    let nic = Arc::new(NicSampler::new());
+    let prober = Arc::new(LatencyProber::new());
     let log_stream = Arc::new(LogStreamer::new());
     let traffic_report_in_flight = Arc::new(AtomicBool::new(false));
+    let nic_report_in_flight = Arc::new(AtomicBool::new(false));
     let live_on_demand = Arc::new(AtomicBool::new(false));
     let live_metrics_until = Arc::new(AtomicI64::new(0));
 
@@ -159,13 +191,32 @@ pub async fn run(cfg: Config, shutdown: tokio::sync::watch::Receiver<bool>) {
     {
         let client_tr = Arc::clone(&client);
         let traffic_tr = Arc::clone(&traffic);
+        let nic_tr = Arc::clone(&nic);
         let in_flight = Arc::clone(&traffic_report_in_flight);
+        let nic_in_flight = Arc::clone(&nic_report_in_flight);
         let lod = Arc::clone(&live_on_demand);
         let until = Arc::clone(&live_metrics_until);
         let mut shutdown_tr = shutdown.clone();
         tokio::spawn(async move {
-            traffic_report_loop(client_tr, traffic_tr, in_flight, lod, until, &mut shutdown_tr)
-                .await;
+            traffic_report_loop(
+                client_tr,
+                traffic_tr,
+                nic_tr,
+                in_flight,
+                nic_in_flight,
+                lod,
+                until,
+                &mut shutdown_tr,
+            )
+            .await;
+        });
+    }
+    {
+        let prober_run = Arc::clone(&prober);
+        let client_probe = Arc::clone(&client);
+        let shutdown_probe = shutdown.clone();
+        tokio::spawn(async move {
+            prober_run.run(client_probe, shutdown_probe).await;
         });
     }
     {
@@ -194,10 +245,19 @@ pub async fn run(cfg: Config, shutdown: tokio::sync::watch::Receiver<bool>) {
                     let si = tokio::time::timeout(Duration::from_secs(10), collect_sys_info())
                         .await
                         .unwrap_or_default();
-                    let public_ip =
-                        tokio::time::timeout(Duration::from_secs(10), detect_public_ipv4())
-                            .await
-                            .unwrap_or_default();
+                    let (public_ip, public_ipv6) = tokio::join!(
+                        async {
+                            tokio::time::timeout(Duration::from_secs(6), detect_public_ipv4())
+                                .await
+                                .unwrap_or_default()
+                        },
+                        async {
+                            tokio::time::timeout(Duration::from_secs(4), detect_public_ipv6())
+                                .await
+                                .unwrap_or_default()
+                        }
+                    );
+                    let (network_interfaces, default_interface) = discover_interfaces();
                     let active = tokio::time::timeout(Duration::from_secs(5), service_active())
                         .await
                         .unwrap_or(false);
@@ -213,20 +273,35 @@ pub async fn run(cfg: Config, shutdown: tokio::sync::watch::Receiver<bool>) {
                         arch: si.arch,
                         kernel: si.kernel,
                         public_ip,
+                        public_ipv6,
+                        cpu_model: si.cpu_model,
+                        cpu_cores: si.cpu_cores,
+                        virtualization: si.virtualization,
+                        network_interfaces,
+                        default_interface,
                         singbox_installed: installed
                             || std::path::Path::new(SINGBOX_BINARY).exists(),
                         singbox_version: ver,
                         panel_url: panel_reg.clone(),
                         config_sha256,
-                        capabilities: vec!["config_hash".into(), "live_on_demand".into()],
+                        capabilities: vec![
+                            "config_hash".into(),
+                            "live_on_demand".into(),
+                            "host_metrics_v2".into(),
+                            "nic_traffic".into(),
+                            "latency_probe".into(),
+                            "monitor_config".into(),
+                        ],
                     }
                 })
             })
         }));
 
         let traffic_hb = Arc::clone(&traffic);
+        let nic_hb = Arc::clone(&nic);
         cbs.heartbeat = Some(Arc::new(move || {
             let traffic_hb = Arc::clone(&traffic_hb);
+            let nic_hb = Arc::clone(&nic_hb);
             Box::pin(async move {
                 let si = tokio::time::timeout(Duration::from_secs(10), collect_sys_info())
                     .await
@@ -245,8 +320,10 @@ pub async fn run(cfg: Config, shutdown: tokio::sync::watch::Receiver<bool>) {
                         .await
                         .unwrap_or(false)
                 };
+                let nic_snap = nic_hb.latest_snapshot();
+                let host = build_host_metrics_snapshot(&si, &nic_snap, active);
                 HeartbeatEvt {
-                    ts: chrono::Utc::now().timestamp(),
+                    ts: host.ts,
                     load1: si.load1,
                     mem_used: si.mem_used,
                     mem_total: si.mem_total,
@@ -254,6 +331,7 @@ pub async fn run(cfg: Config, shutdown: tokio::sync::watch::Receiver<bool>) {
                     singbox_active: active,
                     singbox_version: ver,
                     traffic: traffic_hb.summary_snapshot(),
+                    host: Some(host),
                 }
             })
         }));
@@ -261,6 +339,11 @@ pub async fn run(cfg: Config, shutdown: tokio::sync::watch::Receiver<bool>) {
         let traffic_ack = Arc::clone(&traffic);
         cbs.on_traffic_ack = Some(Arc::new(move |ack| {
             traffic_ack.acknowledge_report(ack);
+        }));
+
+        let nic_ack = Arc::clone(&nic);
+        cbs.on_nic_traffic_ack = Some(Arc::new(move |ack| {
+            nic_ack.acknowledge(ack);
         }));
 
         let lod_cb = Arc::clone(&live_on_demand);
@@ -277,6 +360,13 @@ pub async fn run(cfg: Config, shutdown: tokio::sync::watch::Receiver<bool>) {
             } else {
                 until_cb.store(0, Ordering::SeqCst);
             }
+        }));
+
+        let nic_cfg = Arc::clone(&nic);
+        let prober_cfg = Arc::clone(&prober);
+        cbs.on_monitor_config = Some(Arc::new(move |cmd| {
+            nic_cfg.set_configured_interface(cmd.nic_interface);
+            prober_cfg.update_targets(cmd.latency_targets);
         }));
 
         let version_ready = agent_version.clone();
@@ -302,11 +392,13 @@ pub async fn run(cfg: Config, shutdown: tokio::sync::watch::Receiver<bool>) {
 
         let client_cmd = Arc::clone(&client);
         let log_cmd = Arc::clone(&log_stream);
+        let nic_cmd = Arc::clone(&nic);
         let version_cmd = agent_version.clone();
         let panel_cmd = panel_url.clone();
         cbs.on_command = Some(Arc::new(move |session, env| {
             let client = Arc::clone(&client_cmd);
             let log_stream = Arc::clone(&log_cmd);
+            let nic = Arc::clone(&nic_cmd);
             let agent_version = version_cmd.clone();
             let panel_url = panel_cmd.clone();
             Box::pin(async move {
@@ -315,6 +407,7 @@ pub async fn run(cfg: Config, shutdown: tokio::sync::watch::Receiver<bool>) {
                     env,
                     client,
                     log_stream,
+                    nic,
                     agent_version,
                     panel_url,
                     insecure,
@@ -327,10 +420,13 @@ pub async fn run(cfg: Config, shutdown: tokio::sync::watch::Receiver<bool>) {
     client.run(shutdown).await;
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn traffic_report_loop(
     client: Arc<Client>,
     traffic: Arc<TrafficSampler>,
+    nic: Arc<NicSampler>,
     in_flight: Arc<AtomicBool>,
+    nic_in_flight: Arc<AtomicBool>,
     live_on_demand: Arc<AtomicBool>,
     live_metrics_until: Arc<AtomicI64>,
     shutdown: &mut tokio::sync::watch::Receiver<bool>,
@@ -350,9 +446,47 @@ async fn traffic_report_loop(
                 let now = chrono::Utc::now();
                 let live_active = !live_on_demand.load(Ordering::SeqCst)
                     || now.timestamp() < live_metrics_until.load(Ordering::SeqCst);
+                let nic_snap = nic.sample(now);
                 report_traffic(&client, &traffic, &in_flight, live_active, now).await;
+                report_nic_traffic(&client, &nic, &nic_in_flight).await;
+                if live_active {
+                    let si = collect_sys_info().await;
+                    let sb_active = traffic.is_stats_stream_available() || si.singbox_uptime > 0;
+                    let host = build_host_metrics_snapshot(&si, &nic_snap, sb_active);
+                    let evt = HostMetricsEvt { host: Some(host) };
+                    client.send_event(MessageType::HostMetrics, &evt).await;
+                }
             }
         }
+    }
+}
+
+async fn report_nic_traffic(
+    client: &Client,
+    nic: &NicSampler,
+    in_flight: &Arc<AtomicBool>,
+) {
+    if in_flight
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return;
+    }
+    let Some(report) = nic.next_report() else {
+        in_flight.store(false, Ordering::SeqCst);
+        return;
+    };
+    let flag = Arc::clone(in_flight);
+    let evt = NicTrafficEvt {
+        report: Some(report),
+    };
+    let sent = client
+        .send_event_with_complete(MessageType::NicTraffic, &evt, move |_written| {
+            flag.store(false, Ordering::SeqCst);
+        })
+        .await;
+    if !sent {
+        in_flight.store(false, Ordering::SeqCst);
     }
 }
 
@@ -394,11 +528,13 @@ async fn report_traffic(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn on_command(
     session: u64,
     env: Envelope,
     client: Arc<Client>,
     log_stream: Arc<LogStreamer>,
+    nic: Arc<NicSampler>,
     agent_version: String,
     panel_url: String,
     insecure: bool,
@@ -412,6 +548,7 @@ async fn on_command(
             env,
             client,
             log_stream,
+            nic,
             agent_version,
             panel_url,
             insecure,
@@ -431,11 +568,13 @@ async fn on_command(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn dispatch_with_gate(
     session: u64,
     env: Envelope,
     client: Arc<Client>,
     log_stream: Arc<LogStreamer>,
+    nic: Arc<NicSampler>,
     agent_version: String,
     panel_url: String,
     insecure: bool,
@@ -457,6 +596,7 @@ async fn dispatch_with_gate(
             env,
             client,
             log_stream,
+            nic,
             agent_version,
             panel_url,
             insecure,
@@ -470,6 +610,7 @@ async fn dispatch_with_gate(
             env,
             client,
             log_stream,
+            nic,
             agent_version,
             panel_url,
             insecure,
@@ -478,11 +619,13 @@ async fn dispatch_with_gate(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn dispatch_command(
     session: u64,
     env: Envelope,
     client: Arc<Client>,
     log_stream: Arc<LogStreamer>,
+    nic: Arc<NicSampler>,
     agent_version: String,
     panel_url: String,
     insecure: bool,
@@ -655,12 +798,26 @@ async fn dispatch_command(
             let (installed, ver) = detect_version().await;
             let si = collect_sys_info().await;
             let (_, briefs, has_cfg) = read_config();
-            let public_ip = detect_public_ipv4().await;
+            let (public_ip, public_ipv6) = tokio::join!(
+                async {
+                    tokio::time::timeout(Duration::from_secs(6), detect_public_ipv4())
+                        .await
+                        .unwrap_or_default()
+                },
+                async {
+                    tokio::time::timeout(Duration::from_secs(4), detect_public_ipv6())
+                        .await
+                        .unwrap_or_default()
+                }
+            );
+            let active = service_active().await;
+            let nic_snap = nic.latest_snapshot();
+            let host = build_host_metrics_snapshot(&si, &nic_snap, active);
             let data = StatusData {
                 agent_version,
                 singbox_installed: installed,
                 singbox_version: ver,
-                service_active: service_active().await,
+                service_active: active,
                 service_enabled: service_enabled().await,
                 has_config: has_cfg,
                 inbounds: briefs,
@@ -669,10 +826,17 @@ async fn dispatch_command(
                 arch: si.arch,
                 kernel: si.kernel,
                 public_ip,
+                public_ipv6,
+                cpu_model: si.cpu_model,
+                cpu_cores: si.cpu_cores,
+                virtualization: si.virtualization,
+                network_interfaces: nic_snap.interfaces,
+                default_interface: nic_snap.default_interface,
                 load1: si.load1,
                 mem_used: si.mem_used,
                 mem_total: si.mem_total,
                 uptime: si.uptime,
+                host: Some(host),
             };
             result_data(env.id, data)
         }

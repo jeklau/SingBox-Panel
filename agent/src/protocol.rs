@@ -28,7 +28,9 @@ pub mod msg {
     pub const CMD_UNINSTALL_SINGBOX: &str = "uninstall_singbox";
     pub const CMD_UNINSTALL_AGENT: &str = "uninstall_agent";
     pub const CMD_LIVE_METRICS: &str = "live_metrics";
+    pub const CMD_SET_MONITOR_CONFIG: &str = "set_monitor_config";
     pub const EVT_TRAFFIC_ACK: &str = "traffic_ack";
+    pub const EVT_NIC_TRAFFIC_ACK: &str = "nic_traffic_ack";
 
     pub const EVT_REGISTER: &str = "register";
     pub const EVT_HEARTBEAT: &str = "heartbeat";
@@ -36,6 +38,9 @@ pub mod msg {
     pub const EVT_LOG: &str = "log";
     pub const EVT_TRAFFIC: &str = "traffic";
     pub const EVT_PROGRESS: &str = "progress";
+    pub const EVT_HOST_METRICS: &str = "host_metrics";
+    pub const EVT_NIC_TRAFFIC: &str = "nic_traffic";
+    pub const EVT_LATENCY: &str = "latency";
 }
 
 /// MessageType enumerates the fixed command/event set.
@@ -65,8 +70,12 @@ pub enum MessageType {
     UninstallAgent,
     #[serde(rename = "live_metrics")]
     LiveMetrics,
+    #[serde(rename = "set_monitor_config")]
+    SetMonitorConfig,
     #[serde(rename = "traffic_ack")]
     TrafficAck,
+    #[serde(rename = "nic_traffic_ack")]
+    NicTrafficAck,
     #[serde(rename = "register")]
     Register,
     #[serde(rename = "heartbeat")]
@@ -79,6 +88,12 @@ pub enum MessageType {
     Traffic,
     #[serde(rename = "progress")]
     Progress,
+    #[serde(rename = "host_metrics")]
+    HostMetrics,
+    #[serde(rename = "nic_traffic")]
+    NicTraffic,
+    #[serde(rename = "latency")]
+    Latency,
 }
 
 impl MessageType {
@@ -96,13 +111,18 @@ impl MessageType {
             Self::UninstallSingbox => msg::CMD_UNINSTALL_SINGBOX,
             Self::UninstallAgent => msg::CMD_UNINSTALL_AGENT,
             Self::LiveMetrics => msg::CMD_LIVE_METRICS,
+            Self::SetMonitorConfig => msg::CMD_SET_MONITOR_CONFIG,
             Self::TrafficAck => msg::EVT_TRAFFIC_ACK,
+            Self::NicTrafficAck => msg::EVT_NIC_TRAFFIC_ACK,
             Self::Register => msg::EVT_REGISTER,
             Self::Heartbeat => msg::EVT_HEARTBEAT,
             Self::CommandResult => msg::EVT_COMMAND_RESULT,
             Self::Log => msg::EVT_LOG,
             Self::Traffic => msg::EVT_TRAFFIC,
             Self::Progress => msg::EVT_PROGRESS,
+            Self::HostMetrics => msg::EVT_HOST_METRICS,
+            Self::NicTraffic => msg::EVT_NIC_TRAFFIC,
+            Self::Latency => msg::EVT_LATENCY,
         }
     }
 }
@@ -258,6 +278,18 @@ pub struct RegisterEvt {
     pub kernel: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub public_ip: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub public_ipv6: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub cpu_model: String,
+    #[serde(default, skip_serializing_if = "is_zero_i32")]
+    pub cpu_cores: i32,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub virtualization: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub network_interfaces: Vec<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub default_interface: String,
     pub singbox_installed: bool,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub singbox_version: String,
@@ -281,6 +313,8 @@ pub struct HeartbeatEvt {
     pub singbox_version: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub traffic: Option<TrafficSnapshot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<HostMetricsSnapshot>,
 }
 
 /// TrafficSnapshot contains sing-box cumulative node counters and per-inbound
@@ -396,6 +430,18 @@ pub struct StatusData {
     pub kernel: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub public_ip: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub public_ipv6: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub cpu_model: String,
+    #[serde(default, skip_serializing_if = "is_zero_i32")]
+    pub cpu_cores: i32,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub virtualization: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub network_interfaces: Vec<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub default_interface: String,
     #[serde(default, skip_serializing_if = "is_zero_f64")]
     pub load1: f64,
     #[serde(default, skip_serializing_if = "is_zero_u64")]
@@ -404,6 +450,8 @@ pub struct StatusData {
     pub mem_total: u64,
     #[serde(default, skip_serializing_if = "is_zero_i64")]
     pub uptime: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<HostMetricsSnapshot>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -442,6 +490,100 @@ pub struct StreamLogsCmd {
     pub lines: i32,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub session_id: String,
+}
+
+// ---- Extended host monitoring, NIC traffic, and latency probing ----
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct HostMetricsSnapshot {
+    pub ts: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_percent: Option<f64>,
+    pub load1: f64,
+    pub mem_used: u64,
+    pub mem_total: u64,
+    pub swap_used: u64,
+    pub swap_total: u64,
+    pub disk_used: u64,
+    pub disk_total: u64,
+    pub uptime: i64,
+    pub singbox_uptime: i64,
+    pub singbox_active: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub nic_interface: String,
+    pub nic_rx_rate: u64,
+    pub nic_tx_rate: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub network_interfaces: Vec<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub default_interface: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HostMetricsEvt {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<HostMetricsSnapshot>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct MonitorConfigCmd {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub nic_interface: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub latency_targets: Vec<LatencyTargetSpec>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LatencyTargetSpec {
+    pub id: u64,
+    pub name: String,
+    #[serde(rename = "type")]
+    pub type_: String,
+    pub host: String,
+    #[serde(default, skip_serializing_if = "is_zero_i32")]
+    pub port: i32,
+    #[serde(default, skip_serializing_if = "is_zero_i32")]
+    pub interval_seconds: i32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NicTrafficEvt {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report: Option<NicTrafficReport>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NicTrafficReport {
+    pub session: String,
+    pub sequence: u64,
+    pub interface: String,
+    pub buckets: Vec<NicTrafficBucket>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NicTrafficBucket {
+    pub time: i64,
+    pub rx_bytes: u64,
+    pub tx_bytes: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct NicTrafficAck {
+    pub session: String,
+    pub sequence: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LatencyReportEvt {
+    pub samples: Vec<LatencySampleItem>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LatencySampleItem {
+    pub target_id: u64,
+    pub sampled_at: i64,
+    pub latency_ms: f64,
+    pub ok: bool,
 }
 
 fn is_zero_i32(v: &i32) -> bool {

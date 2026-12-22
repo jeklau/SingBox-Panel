@@ -31,7 +31,9 @@ const (
 	CmdUninstallSingbox MessageType = "uninstall_singbox"
 	CmdUninstallAgent   MessageType = "uninstall_agent"
 	CmdLiveMetrics      MessageType = "live_metrics"
+	CmdSetMonitorConfig MessageType = "set_monitor_config"
 	EvtTrafficAck       MessageType = "traffic_ack"
+	EvtNICTrafficAck    MessageType = "nic_traffic_ack"
 
 	// Agent -> Panel events.
 	EvtRegister      MessageType = "register"
@@ -40,6 +42,9 @@ const (
 	EvtLog           MessageType = "log"
 	EvtTraffic       MessageType = "traffic"
 	EvtProgress      MessageType = "progress"
+	EvtHostMetrics   MessageType = "host_metrics"
+	EvtNICTraffic    MessageType = "nic_traffic"
+	EvtLatency       MessageType = "latency"
 )
 
 // Envelope is the wire format for every message.
@@ -163,29 +168,36 @@ type LogsData struct {
 
 // RegisterEvt is sent immediately after the WS handshake authenticates.
 type RegisterEvt struct {
-	AgentVersion     string   `json:"agent_version"`
-	Hostname         string   `json:"hostname"`
-	OS               string   `json:"os"`
-	Arch             string   `json:"arch"`
-	Kernel           string   `json:"kernel"`
-	PublicIP         string   `json:"public_ip,omitempty"`
-	SingboxInstalled bool     `json:"singbox_installed"`
-	SingboxVersion   string   `json:"singbox_version,omitempty"`
-	PanelURL         string   `json:"panel_url,omitempty"`
-	ConfigSHA256     string   `json:"config_sha256,omitempty"`
-	Capabilities     []string `json:"capabilities,omitempty"`
+	AgentVersion      string   `json:"agent_version"`
+	Hostname          string   `json:"hostname"`
+	OS                string   `json:"os"`
+	Arch              string   `json:"arch"`
+	Kernel            string   `json:"kernel"`
+	PublicIP          string   `json:"public_ip,omitempty"`
+	PublicIPv6        string   `json:"public_ipv6,omitempty"`
+	CPUModel          string   `json:"cpu_model,omitempty"`
+	CPUCores          int      `json:"cpu_cores,omitempty"`
+	Virtualization    string   `json:"virtualization,omitempty"`
+	NetworkInterfaces []string `json:"network_interfaces,omitempty"`
+	DefaultInterface  string   `json:"default_interface,omitempty"`
+	SingboxInstalled  bool     `json:"singbox_installed"`
+	SingboxVersion    string   `json:"singbox_version,omitempty"`
+	PanelURL          string   `json:"panel_url,omitempty"`
+	ConfigSHA256      string   `json:"config_sha256,omitempty"`
+	Capabilities      []string `json:"capabilities,omitempty"`
 }
 
 // HeartbeatEvt is sent periodically.
 type HeartbeatEvt struct {
-	TS             int64            `json:"ts"`
-	Load1          float64          `json:"load1"`
-	MemUsed        uint64           `json:"mem_used"`
-	MemTotal       uint64           `json:"mem_total"`
-	Uptime         int64            `json:"uptime"`
-	SingboxActive  bool             `json:"singbox_active"`
-	SingboxVersion string           `json:"singbox_version,omitempty"`
-	Traffic        *TrafficSnapshot `json:"traffic,omitempty"`
+	TS             int64                `json:"ts"`
+	Load1          float64              `json:"load1"`
+	MemUsed        uint64               `json:"mem_used"`
+	MemTotal       uint64               `json:"mem_total"`
+	Uptime         int64                `json:"uptime"`
+	SingboxActive  bool                 `json:"singbox_active"`
+	SingboxVersion string               `json:"singbox_version,omitempty"`
+	Traffic        *TrafficSnapshot     `json:"traffic,omitempty"`
+	Host           *HostMetricsSnapshot `json:"host,omitempty"`
 }
 
 // TrafficSnapshot contains sing-box's cumulative node counters and the
@@ -279,22 +291,29 @@ type InboundBrief struct {
 
 // StatusData is the Data payload of a get_status command_result.
 type StatusData struct {
-	AgentVersion     string         `json:"agent_version,omitempty"`
-	SingboxInstalled bool           `json:"singbox_installed"`
-	SingboxVersion   string         `json:"singbox_version"`
-	ServiceActive    bool           `json:"service_active"`
-	ServiceEnabled   bool           `json:"service_enabled"`
-	HasConfig        bool           `json:"has_config"`
-	Inbounds         []InboundBrief `json:"inbounds,omitempty"`
-	Hostname         string         `json:"hostname,omitempty"`
-	OS               string         `json:"os,omitempty"`
-	Arch             string         `json:"arch,omitempty"`
-	Kernel           string         `json:"kernel,omitempty"`
-	PublicIP         string         `json:"public_ip,omitempty"`
-	Load1            float64        `json:"load1,omitempty"`
-	MemUsed          uint64         `json:"mem_used,omitempty"`
-	MemTotal         uint64         `json:"mem_total,omitempty"`
-	Uptime           int64          `json:"uptime,omitempty"`
+	AgentVersion      string               `json:"agent_version,omitempty"`
+	SingboxInstalled  bool                 `json:"singbox_installed"`
+	SingboxVersion    string               `json:"singbox_version"`
+	ServiceActive     bool                 `json:"service_active"`
+	ServiceEnabled    bool                 `json:"service_enabled"`
+	HasConfig         bool                 `json:"has_config"`
+	Inbounds          []InboundBrief       `json:"inbounds,omitempty"`
+	Hostname          string               `json:"hostname,omitempty"`
+	OS                string               `json:"os,omitempty"`
+	Arch              string               `json:"arch,omitempty"`
+	Kernel            string               `json:"kernel,omitempty"`
+	PublicIP          string               `json:"public_ip,omitempty"`
+	PublicIPv6        string               `json:"public_ipv6,omitempty"`
+	CPUModel          string               `json:"cpu_model,omitempty"`
+	CPUCores          int                  `json:"cpu_cores,omitempty"`
+	Virtualization    string               `json:"virtualization,omitempty"`
+	NetworkInterfaces []string             `json:"network_interfaces,omitempty"`
+	DefaultInterface  string               `json:"default_interface,omitempty"`
+	Load1             float64              `json:"load1,omitempty"`
+	MemUsed           uint64               `json:"mem_used,omitempty"`
+	MemTotal          uint64               `json:"mem_total,omitempty"`
+	Uptime            int64                `json:"uptime,omitempty"`
+	Host              *HostMetricsSnapshot `json:"host,omitempty"`
 }
 
 // ConfigData is the Data payload of a get_config command_result: the current
@@ -334,4 +353,87 @@ type StreamLogsCmd struct {
 	Enable    bool   `json:"enable"`               // true = start streaming, false = stop
 	Lines     int    `json:"lines,omitempty"`      // initial tail lines when enabling
 	SessionID string `json:"session_id,omitempty"` // panel-side browser session reference
+}
+
+// ---- Extended host monitoring, NIC traffic, and latency probing ----
+
+// HostMetricsSnapshot carries live host resource and NIC rate telemetry.
+type HostMetricsSnapshot struct {
+	TS                int64    `json:"ts"`
+	CPUPercent        *float64 `json:"cpu_percent,omitempty"`
+	Load1             float64  `json:"load1"`
+	MemUsed           uint64   `json:"mem_used"`
+	MemTotal          uint64   `json:"mem_total"`
+	SwapUsed          uint64   `json:"swap_used"`
+	SwapTotal         uint64   `json:"swap_total"`
+	DiskUsed          uint64   `json:"disk_used"`
+	DiskTotal         uint64   `json:"disk_total"`
+	Uptime            int64    `json:"uptime"`
+	SingboxUptime     int64    `json:"singbox_uptime"`
+	SingboxActive     bool     `json:"singbox_active"`
+	NICInterface      string   `json:"nic_interface,omitempty"`
+	NICRxRate         uint64   `json:"nic_rx_rate"`
+	NICTxRate         uint64   `json:"nic_tx_rate"`
+	NetworkInterfaces []string `json:"network_interfaces,omitempty"`
+	DefaultInterface  string   `json:"default_interface,omitempty"`
+}
+
+// HostMetricsEvt pushes a live host metrics snapshot every 3s while SSE viewers are active.
+type HostMetricsEvt struct {
+	Host *HostMetricsSnapshot `json:"host,omitempty"`
+}
+
+// MonitorConfigCmd synchronizes per-server monitoring settings from panel to agent.
+type MonitorConfigCmd struct {
+	NICInterface   string              `json:"nic_interface,omitempty"`
+	LatencyTargets []LatencyTargetSpec `json:"latency_targets,omitempty"`
+}
+
+// LatencyTargetSpec describes one periodic probe target executed by the agent.
+type LatencyTargetSpec struct {
+	ID              uint   `json:"id"`
+	Name            string `json:"name"`
+	Type            string `json:"type"` // "tcping" | "icmp"
+	Host            string `json:"host"`
+	Port            int    `json:"port,omitempty"`
+	IntervalSeconds int    `json:"interval_seconds,omitempty"`
+}
+
+// NICTrafficEvt delivers an acknowledged batch of closed UTC-minute host NIC deltas.
+type NICTrafficEvt struct {
+	Report *NICTrafficReport `json:"report,omitempty"`
+}
+
+// NICTrafficReport is immutable until acknowledged via EvtNICTrafficAck.
+type NICTrafficReport struct {
+	Session   string             `json:"session"`
+	Sequence  uint64             `json:"sequence"`
+	Interface string             `json:"interface"`
+	Buckets   []NICTrafficBucket `json:"buckets"`
+}
+
+// NICTrafficBucket holds host interface rx/tx byte deltas for one UTC minute.
+type NICTrafficBucket struct {
+	Time    int64  `json:"time"`
+	RxBytes uint64 `json:"rx_bytes"`
+	TxBytes uint64 `json:"tx_bytes"`
+}
+
+// NICTrafficAck confirms durable persistence of a NICTrafficReport.
+type NICTrafficAck struct {
+	Session  string `json:"session"`
+	Sequence uint64 `json:"sequence"`
+}
+
+// LatencyReportEvt delivers a batch of probe results from the agent.
+type LatencyReportEvt struct {
+	Samples []LatencySampleItem `json:"samples"`
+}
+
+// LatencySampleItem is one probe measurement against a configured LatencyTarget.
+type LatencySampleItem struct {
+	TargetID  uint    `json:"target_id"`
+	SampledAt int64   `json:"sampled_at"`
+	LatencyMS float64 `json:"latency_ms"`
+	OK        bool    `json:"ok"`
 }

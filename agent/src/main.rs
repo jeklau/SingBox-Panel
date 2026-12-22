@@ -20,7 +20,7 @@ fn agent_version() -> String {
         }
     }
     option_env!("AGENT_VERSION")
-        .unwrap_or("v1.1.0")
+        .unwrap_or("v1.2.0")
         .to_string()
 }
 

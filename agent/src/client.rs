@@ -71,7 +71,9 @@ pub struct ClientCallbacks {
         >,
     >,
     pub on_traffic_ack: Option<Arc<dyn Fn(TrafficAck) + Send + Sync>>,
+    pub on_nic_traffic_ack: Option<Arc<dyn Fn(protocol::NicTrafficAck) + Send + Sync>>,
     pub on_live_metrics: Option<Arc<dyn Fn(protocol::LiveMetricsCmd) + Send + Sync>>,
+    pub on_monitor_config: Option<Arc<dyn Fn(protocol::MonitorConfigCmd) + Send + Sync>>,
     pub on_connected: Option<Arc<dyn Fn() + Send + Sync>>,
     pub on_disconnected: Option<Arc<dyn Fn() + Send + Sync>>,
 }
@@ -540,10 +542,30 @@ async fn handle_incoming(
         }
         return;
     }
+    if env.type_ == MessageType::NicTrafficAck {
+        if let Ok(ack) = env.decode::<protocol::NicTrafficAck>() {
+            if let Ok(cbs) = callbacks.read() {
+                if let Some(cb) = cbs.on_nic_traffic_ack.as_ref() {
+                    cb(ack);
+                }
+            }
+        }
+        return;
+    }
     if env.type_ == MessageType::LiveMetrics {
         if let Ok(cmd) = env.decode::<protocol::LiveMetricsCmd>() {
             if let Ok(cbs) = callbacks.read() {
                 if let Some(cb) = cbs.on_live_metrics.as_ref() {
+                    cb(cmd);
+                }
+            }
+        }
+        return;
+    }
+    if env.type_ == MessageType::SetMonitorConfig {
+        if let Ok(cmd) = env.decode::<protocol::MonitorConfigCmd>() {
+            if let Ok(cbs) = callbacks.read() {
+                if let Some(cb) = cbs.on_monitor_config.as_ref() {
                     cb(cmd);
                 }
             }

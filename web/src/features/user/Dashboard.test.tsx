@@ -42,6 +42,14 @@ afterEach(() => {
   vi.unstubAllGlobals()
 })
 
+const copyClientSubscription = async (label: string) => {
+  fireEvent.click(screen.getByRole('button', { name: `查看 ${label} 订阅` }))
+  const dialog = screen.getByRole('dialog', { name: label })
+  fireEvent.click(within(dialog).getByRole('button', { name: '复制链接' }))
+  fireEvent.click(within(dialog.querySelector('footer')!).getByRole('button', { name: '关闭' }))
+  await waitFor(() => expect(screen.queryByRole('dialog', { name: label })).toBeNull())
+}
+
 describe('user subscription dashboard', () => {
   it.each([false, true])('places reset below the subscription links without a page title or password action (mobile: %s)', async (mobile) => {
     vi.stubGlobal('innerWidth', mobile ? 390 : 1280)
@@ -56,8 +64,8 @@ describe('user subscription dashboard', () => {
     expect(screen.queryByRole('button', { name: '修改密码' })).toBeNull()
     expect(document.querySelector('input[type="password"]')).toBeNull()
     await screen.findByText('Tokyo')
-    for (const [label, target] of [['Surge', 'surge'], ['ClashMeta', 'clash'], ['Shadowrocket', 'shadowrocket']]) {
-      fireEvent.click(screen.getByRole('button', { name: `复制 ${label} 订阅链接` }))
+    for (const [label, target] of [['Surge', 'surge'], ['ClashMeta', 'clash'], ['Shadowrocket', 'shadowrocket'], ['sing-box', 'sing-box']]) {
+      await copyClientSubscription(label)
       await waitFor(() => expect(copyToClipboard).toHaveBeenLastCalledWith(`https://panel.example/sub/test?target=${target}`))
     }
   })
@@ -92,8 +100,8 @@ describe('user subscription dashboard', () => {
     expect(within(detail).queryByText('old-uuid')).toBeNull()
     expect(within(detail).getByText(nextNode.link)).toBeTruthy()
     fireEvent.click(within(detail.querySelector('footer')!).getByRole('button', { name: '关闭' }))
-    for (const [label, target] of [['Surge', 'surge'], ['ClashMeta', 'clash'], ['Shadowrocket', 'shadowrocket']]) {
-      fireEvent.click(screen.getByRole('button', { name: `复制 ${label} 订阅链接` }))
+    for (const [label, target] of [['Surge', 'surge'], ['ClashMeta', 'clash'], ['Shadowrocket', 'shadowrocket'], ['sing-box', 'sing-box']]) {
+      await copyClientSubscription(label)
       await waitFor(() => expect(copyToClipboard).toHaveBeenLastCalledWith(`${nextUrl}?target=${target}`))
     }
     expect(resetSub).toHaveBeenCalledTimes(1)
@@ -111,7 +119,7 @@ describe('user subscription dashboard', () => {
     expect(getUserNodes).toHaveBeenCalledTimes(1)
     fireEvent.click(within(screen.getByRole('alertdialog')).getByRole('button', { name: '取消' }))
     expect(screen.getByText('Tokyo')).toBeTruthy()
-    fireEvent.click(screen.getByRole('button', { name: '复制 Surge 订阅链接' }))
+    await copyClientSubscription('Surge')
     await waitFor(() => expect(copyToClipboard).toHaveBeenCalledWith('https://panel.example/sub/test?target=surge'))
   })
 
@@ -125,7 +133,7 @@ describe('user subscription dashboard', () => {
     await screen.findByText('暂时无法刷新节点')
     await waitFor(() => expect(screen.queryByRole('alertdialog')).toBeNull())
     expect(screen.queryByText('Tokyo')).toBeNull()
-    fireEvent.click(screen.getByRole('button', { name: '复制 Surge 订阅链接' }))
+    await copyClientSubscription('Surge')
     await waitFor(() => expect(copyToClipboard).toHaveBeenCalledWith(`${nextUrl}?target=surge`))
     vi.mocked(getUserNodes).mockResolvedValue([nextNode])
     fireEvent.click(screen.getByRole('button', { name: '重试' }))

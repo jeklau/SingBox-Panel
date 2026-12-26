@@ -85,7 +85,7 @@ describe('user detail navigation', () => {
     const link = await screen.findByRole('link', { name: '管理 alice' })
     expect(link.getAttribute('href')).toBe('/admin/users/2')
     fireEvent.click(link.closest('tr')!)
-    await screen.findByRole('button', { name: '复制 Surge 订阅链接' })
+    await screen.findByRole('button', { name: '查看 Surge 订阅' })
     expect(screen.getByTestId('location').textContent).toBe('/admin/users/2')
     expect(screen.getAllByRole('heading', { level: 1 }).map((heading) => heading.textContent)).toEqual(['alice'])
     expect(within(nav).getByRole('link', { name: '用户' }).getAttribute('aria-current')).toBe('page')
@@ -96,7 +96,7 @@ describe('user detail navigation', () => {
 
   it.each(['/dashboard', '/admin/users?tab=subscription'])('redirects the old %s entry to the admin detail', async (path) => {
     mount(path)
-    await screen.findByRole('button', { name: '复制 Surge 订阅链接' })
+    await screen.findByRole('button', { name: '查看 Surge 订阅' })
     expect(screen.getByTestId('location').textContent).toBe('/admin/users/1')
     expect(listUsers).not.toHaveBeenCalled()
     expect(screen.queryByRole('tab', { name: '我的订阅' })).toBeNull()
@@ -107,7 +107,7 @@ describe('user detail navigation', () => {
     vi.mocked(getUser).mockRejectedValue(new Error('用户不存在'))
     mount('/admin/users/999')
     await screen.findByText('用户不存在')
-    expect(screen.queryByRole('button', { name: '复制 Surge 订阅链接' })).toBeNull()
+    expect(screen.queryByRole('button', { name: '查看 Surge 订阅' })).toBeNull()
     expect(getUserAccess).not.toHaveBeenCalled()
     fireEvent.click(screen.getByRole('link', { name: '返回用户' }))
     await screen.findByRole('button', { name: '新增用户' })
@@ -137,23 +137,31 @@ describe('editing a selected user subscription', () => {
     expect(dialog.textContent).toContain('离线节点将在重连后同步')
     fireEvent.click(within(dialog).getByRole('button', { name: '重置' }))
     await waitFor(() => expect(screen.queryByRole('alertdialog')).toBeNull())
-    fireEvent.click(screen.getByRole('button', { name: '复制 Surge 订阅链接' }))
+    fireEvent.click(screen.getByRole('button', { name: '查看 Surge 订阅' }))
+    const subDialog = screen.getByRole('dialog', { name: 'Surge' })
+    fireEvent.click(within(subDialog).getByRole('button', { name: '复制链接' }))
     await waitFor(() => expect(copyToClipboard).toHaveBeenCalledWith('https://panel.example/sub/reset?target=surge'))
+    fireEvent.click(within(subDialog.querySelector('footer')!).getByRole('button', { name: '关闭' }))
     expect(resetSub).toHaveBeenCalledTimes(1)
     expect(useAuth.getState().user).toEqual(admin)
   })
 
-  it('copies the selected user URL in each format without switching the admin session', async () => {
+  it('opens QR modal and copies the selected user URL in each format without switching the admin session', async () => {
     mount('/admin/users/2')
     await screen.findByRole('heading', { name: 'alice' })
-    for (const [label, target] of [['Surge', 'surge'], ['ClashMeta', 'clash'], ['Shadowrocket', 'shadowrocket']]) {
-      const button = screen.getByRole('button', { name: `复制 ${label} 订阅链接` })
+    for (const [label, target] of [['Surge', 'surge'], ['ClashMeta', 'clash'], ['Shadowrocket', 'shadowrocket'], ['sing-box', 'sing-box']]) {
+      const button = screen.getByRole('button', { name: `查看 ${label} 订阅` })
       const logo = button.querySelector('img')!
       expect(logo.getAttribute('width')).toBe('28')
       expect(logo.getAttribute('height')).toBe('28')
       expect(logo.draggable).toBe(false)
       fireEvent.click(button)
+      const subDialog = screen.getByRole('dialog', { name: label })
+      expect(within(subDialog).getByRole('img', { name: `${label} 订阅链接二维码` })).toBeTruthy()
+      fireEvent.click(within(subDialog).getByRole('button', { name: '复制链接' }))
       await waitFor(() => expect(copyToClipboard).toHaveBeenLastCalledWith(`https://panel.example/sub/user-2?target=${target}`))
+      fireEvent.click(within(subDialog.querySelector('footer')!).getByRole('button', { name: '关闭' }))
+      await waitFor(() => expect(screen.queryByRole('dialog', { name: label })).toBeNull())
     }
     expect(getMe).not.toHaveBeenCalled()
     expect(useAuth.getState().user).toEqual(admin)
